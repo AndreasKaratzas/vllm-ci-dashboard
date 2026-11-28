@@ -3090,7 +3090,11 @@ def select_publication(
         # surface or one undeclared audit code to an unavailable restored
         # surface. Both grow monotonically and are bounded by the surfaces and
         # the audit's code vocabulary. A passing pass may then only narrow the
-        # declarations to what it accepted, which converges in one more pass.
+        # declarations to what it accepted, which converges in one more pass,
+        # unless an unavailable surface's check is skipped rather than
+        # downgraded: the narrowed set then fails again and the loop would
+        # alternate until the job timeout while holding gh-pages-deploy.
+        narrowed_from: list[dict[str, dict]] = []
         while True:
             restore_active_fallback()
             rebuild_operations_with_baseline_recovery()
@@ -3132,8 +3136,10 @@ def select_publication(
 
             if not final.errors and not unrouted_final_degradations:
                 accepted = accepted_unavailable_declarations(final_degradations)
-                if accepted == unavailable:
+                if accepted == unavailable or unavailable in narrowed_from:
+                    # A revisited set just passed the complete audit as declared.
                     break
+                narrowed_from.append(copy.deepcopy(unavailable))
                 unavailable.clear()
                 unavailable.update(accepted)
                 continue
