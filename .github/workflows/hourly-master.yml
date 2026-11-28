@@ -1783,7 +1783,9 @@ jobs:
             export CI_CORE_COLLECTOR_FAILED=true
           fi
           echo "diagnostics_ready=true" >> "$GITHUB_OUTPUT"
-          python - <<'PY'
+          # A CI-core audit failure falls back only ci_core; the other
+          # surfaces still reach the final selector and publish.
+          if ! python - <<'PY'
           import json
           import os
           import subprocess
@@ -1820,6 +1822,24 @@ jobs:
               print(f"Current CI core diagnostics could not be written ({type(exc).__name__})", file=sys.stderr)
           raise SystemExit(exit_code)
           PY
+          then
+            VALIDATION_LOG="$RUNNER_TEMP/ci-core-validation-errors.log"
+            # Only audit findings fall back ci_core; a missing report or a
+            # crashed audit tool stays fatal.
+            if ! python -c 'import json, sys
+          errors = json.load(open(sys.argv[1])).get("final_errors") or []
+          if not errors or any(row.get("code") == "ci-core-audit-report-unavailable" for row in errors):
+              sys.exit(1)
+          print(json.dumps({"reason_class": "command-error"}))
+          for row in errors:
+              print("error %s: %s" % (row.get("code"), row.get("message")))' \
+              "$RUNNER_TEMP/ci-core-validation.json" > "$VALIDATION_LOG" 2>/dev/null; then
+              echo "::error title=Current CI core validation::The CI-core audit did not produce a usable report."
+              exit 1
+            fi
+            record_surface_failure ci_core "Current CI core validation" 1 \
+              "$VALIDATION_LOG" audit_dashboard_data.py
+          fi
 
       - name: Upload current CI core validation diagnostics
         if: >-
