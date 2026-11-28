@@ -2498,6 +2498,33 @@ class TestHourlyMasterWorkflow:
         assert "private-agent" not in artifact.read_text()
         assert len(artifact.read_bytes()) <= selector.SELECTION_DIAGNOSTICS_MAX_BYTES
 
+    def test_live_contract_failures_fall_back_only_their_collectible_surfaces(self, tmp_path):
+        """A failing workload_mapping contract must not refuse every other surface."""
+        steps = next(iter(_load_workflow("hourly-master.yml")["jobs"].values()))["steps"]
+        names = [step.get("name") for step in steps]
+        route = steps[names.index("Route candidate live snapshot contract failures")]
+        assert names.index("Route candidate live snapshot contract failures") < names.index("Select validated publication surfaces")
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "pytest").write_text(
+            "#!/bin/sh\nprintf 'queue_workload\\ndocker_builds\\nci_core\\nqueue_workload\\n'"
+            " >> \"$LIVE_DATA_FAILED_SURFACES_FILE\"\n"
+            "echo 'FAILED tests/vllm/test_data_schemas.py::TestWorkloadMapping::test_x'\nexit 1\n"
+        )
+        (bin_dir / "pytest").chmod(0o755)
+        recorded = tmp_path / "recorded"
+        helpers = tmp_path / "helpers.sh"
+        helpers.write_text(
+            'surface_is_current() { [ "$1" != ci_core ]; }\n'
+            f"record_surface_failure() {{ echo \"$1|$2\" >> {recorded}; }}\n"
+        )
+        env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "RUNNER_TEMP": str(tmp_path),
+               "PUBLICATION_COLLECTOR_HELPERS": str(helpers)}
+        result = subprocess.run(["bash", "-e", "-c", route["run"]], env=env, cwd=tmp_path,
+                                capture_output=True, text=True, timeout=10, check=True)
+        assert recorded.read_text() == "queue_workload|Live snapshot contract\n"
+        assert "docker_builds live contract failure is left to the strict live audit" in result.stdout
+
     @staticmethod
     def _run_ci_core_validation_step(tmp_path, final_errors):
         steps = next(iter(_load_workflow("hourly-master.yml")["jobs"].values()))["steps"]

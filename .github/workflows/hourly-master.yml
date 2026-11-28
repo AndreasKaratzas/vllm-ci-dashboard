@@ -2136,6 +2136,35 @@ jobs:
             echo "::warning::Docker builds bootstrap is unobserved; a not-collected seed stays degraded."
           fi
 
+      # A live snapshot contract owned by one surface falls back that surface
+      # instead of refusing the whole snapshot in the strict live audit below.
+      - name: Route candidate live snapshot contract failures
+        if: >-
+          inputs.dns_generation == '' && inputs.queue_generation == '' &&
+          steps.request-attempt.outputs.request_mode == 'reserved'
+        env:
+          CI: "1"
+          MAX_DATA_AGE_HOURS: "36"
+        run: |
+          set -euo pipefail
+          source "$PUBLICATION_COLLECTOR_HELPERS"
+          ROUTED="$RUNNER_TEMP/live-contract-failed-surfaces.txt"
+          LOG="$RUNNER_TEMP/live-contract-preflight.log"
+          : > "$ROUTED"
+          LIVE_DATA_FAILED_SURFACES_FILE="$ROUTED" \
+            pytest tests/ -m live_data -q --tb=no -p no:cacheprovider > "$LOG" 2>&1 || true
+          grep -E '^(FAILED|ERROR) ' "$LOG" || true
+          for surface in $(sort -u "$ROUTED"); do
+            case "$surface" in
+              ci_core|ci_analytics|queue|queue_capacity|queue_workload|queue_omni|queue_lifecycle|agent_health|dns_health|github_home|perf_eval)
+                if surface_is_current "$surface"; then
+                  record_surface_failure "$surface" "Live snapshot contract" 1 "$LOG" pytest
+                fi
+                ;;
+              *) echo "::notice::$surface live contract failure is left to the strict live audit." ;;
+            esac
+          done
+
       # Reconcile every candidate data transaction before tests, rendering, or
       # issue side effects. Collector failures force an atomic last-known-good
       # restore; global/code/audit failures remain fatal in the selector.

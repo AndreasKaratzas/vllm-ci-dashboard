@@ -118,9 +118,19 @@ def _published_unavailable_surfaces() -> frozenset[str]:
 def pytest_runtest_makereport(item, call):
     outcome = yield
     report = outcome.get_result()
-    if report.when != "call" or not report.failed or item.get_closest_marker("live_data") is None:
+    # A corrupt data file can break a fixture, so setup errors are routed too.
+    if report.when not in {"setup", "call"} or not report.failed or item.get_closest_marker("live_data") is None:
         return
-    if not live_data_test_surfaces(item.nodeid):
+    surfaces = live_data_test_surfaces(item.nodeid)
+    if not surfaces:
+        return
+    # Data Collection routes a candidate's contract failures to their surfaces
+    # before selection, so one bad surface falls back alone.
+    routed = os.environ.get("LIVE_DATA_FAILED_SURFACES_FILE")
+    if routed:
+        with open(routed, "a", encoding="utf-8") as handle:
+            handle.write("".join(f"{surface}\n" for surface in sorted(surfaces)))
+    if report.when != "call":
         return
     excused = excused_live_data_failure(item.nodeid, _published_unavailable_surfaces())
     if excused:
