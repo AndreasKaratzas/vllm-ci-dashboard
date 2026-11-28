@@ -123,3 +123,17 @@ def test_ci_health_publishes_unattested_source_jobs(tmp_path):
         "unattested_job_count": 60,
         "unattested_jobs": jobs[:50],
     }
+
+
+def test_keyless_attempt_on_gpu_size_lane_binds_its_bare_source_pool():
+    """ci-infra#952 lanes fold to amd_mi355_dpx_1, but the source pool stays mi355_dpx."""
+    build = _keyless_rerouted_source_build()
+    job = build["jobs"][1]
+    job.pop("agent_queue")
+    job["agent_query_rules"] = ["queue=amd_mi355_dpx", "gpu_size=1"]
+    job["name"] = "LM Eval Small Models"
+    rows = _current_scope_results([TestResult(**_record(job["name"], job_id=job["id"]))], "amd", build)
+    commit, definitions = _amd_source_definition_catalog(_rerouted_source_report())
+    unattested: dict[str, dict] = {}
+    _attest_amd_source_results(rows, build, commit, definitions, unattested)
+    assert unattested == {}

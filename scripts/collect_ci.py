@@ -97,6 +97,7 @@ from vllm.ci.models import (
 from vllm.pipelines import (
     PIPELINES as VLLM_PIPELINES, BK_ORG as VLLM_ORG, SKIP_JOB_PATTERNS,
     _job_queue,
+    _physical_job_queue,
     pipeline_job_matches_scope,
 )
 from vllm.amd_queue_registry import lanes, tracked_queues
@@ -633,7 +634,7 @@ def _attest_amd_source_results(
             # Some REST rosters retain only an opaque step UUID. Their original
             # explicit AMD declaration can bind one pinned source definition;
             # a generic normalized label cannot authorize a rerouting alias.
-            pool = _job_queue(job).removeprefix("amd_")
+            pools = {queue.casefold().removeprefix("amd_") for queue in (_job_queue(job), _physical_job_queue(job)) if queue}
             candidates = [identity for identity, definition in definitions.items()
                           if _amd_declared_route_matches(str(job.get("name") or ""), definition, _job_queue(job))]
             if candidates:
@@ -643,7 +644,7 @@ def _attest_amd_source_results(
                 clean = replace(clean, source_definition_id=identity,
                                 source_agent_pool=definitions[identity][1], source_commit=commit,
                                 step_id=raw_step["id"], source_binding_basis="pinned_declared_label")
-            elif len(routes.get((label, pool), ())) != 1 or _amd_declared_label_signature(str(job.get("name") or ""))[1]:
+            elif len(set().union(*(routes.get((label, pool), ()) for pool in pools))) != 1 or _amd_declared_label_signature(str(job.get("name") or ""))[1]:
                 _record_unattested(unattested, clean, job, "",
                                    "AMD rerouted runtime attempt requires a pinned declared source identity")
         attested.append(clean)
