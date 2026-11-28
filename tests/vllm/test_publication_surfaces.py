@@ -2198,6 +2198,49 @@ def test_carried_unavailable_declaration_tracks_the_current_audit(
     assert _outputs(outputs)["unavailable_surfaces"] == ""
 
 
+def test_selector_stops_when_an_unavailable_check_is_skipped_instead_of_downgraded(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Narrowing the declaration re-raises the skipped error; publish the passing set."""
+    repo, baseline, state_path, _ = _agent_health_contract_repo(
+        tmp_path, monkeypatch, baseline_contract="current"
+    )
+    audit_runs: list[bool] = []
+
+    class SkippedWhenUnavailableAudit(DashboardAudit):
+        def audit_publication_surface_files(self) -> None:
+            return None
+
+        def run(self):
+            audit_runs.append("agent_health" in self.unavailable_surfaces())
+            if len(audit_runs) > 20:
+                pytest.fail("publication selection did not converge")
+            if not audit_runs[-1]:
+                self.error(
+                    "operations-stale-source",
+                    "agent health is older than the snapshot",
+                    "data/vllm/ci/operations_v2.json",
+                    context={"source": "agent_health"},
+                )
+            self.accept_unavailable_surfaces()
+            return self.report
+
+    monkeypatch.setattr(selector_module, "DashboardAudit", SkippedWhenUnavailableAudit)
+    (repo / QUEUE_JOBS_RELATIVE).write_text('{"generation":"candidate"}\n')
+    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+
+    state = selector_module.select_publication(
+        repo, baseline, state_path, refresh_only_surface="queue"
+    )
+
+    assert audit_runs == [False, False, True, False, True]
+    assert state["unavailable_surfaces"] == ["agent_health"]
+    assert state["unavailable_reasons"]["agent_health"]["codes"] == ["operations-stale-source"]
+    assert state["final_errors"] == []
+    assert json.loads((repo / QUEUE_JOBS_RELATIVE).read_text()) == {"generation": "candidate"}
+
+
 def test_unavailable_surface_still_blocks_on_a_global_finding(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

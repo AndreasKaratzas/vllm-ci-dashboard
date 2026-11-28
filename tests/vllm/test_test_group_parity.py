@@ -292,6 +292,22 @@ def test_runtime_cpu_annotation_requires_exact_commit_step_and_physical_route():
     assert failure.value.reason_class == "schema-drift"
 
 
+def test_runtime_cpu_annotation_joins_a_gpu_size_lane_to_its_bare_source_pool():
+    """ci-infra#952 tags amd_mi300_dpx jobs gpu_size=1; a no_gpu step stays CPU-only."""
+    current = snapshot()
+    current = source.MainCISnapshot(SHA, current.files, GENERATED_AT, "c" * 40)
+    label = ":amd: (MI300 DPX) Torch Stable ABI Audit"
+    current.files[FILE]["steps"].append({
+        "key": "amd-torch-stable-abi-audit", "label": label, "device": "mi300_dpx", "no_gpu": True,
+    })
+    lane = {"step_key": "amd-torch-stable-abi-audit", "name": label,
+            "agent_query_rules": ["queue=amd_mi300_dpx", "gpu_size=1"]}
+    jobs = [{"id": "lane", **lane},
+            {"id": "other-family", **lane, "agent_query_rules": ["queue=amd_mi355", "gpu_size=1"]}]
+    result = source.annotate_runtime_source_scope({"commit": SHA, "jobs": jobs}, snapshot=current)
+    assert [job["id"] for job in result["jobs"] if job.get("source_no_gpu")] == ["lane"]
+
+
 def test_runtime_annotation_never_trusts_a_retained_cpu_exclusion():
     current = snapshot()
     current = source.MainCISnapshot(SHA, current.files, GENERATED_AT, "c" * 40)

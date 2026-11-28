@@ -682,7 +682,7 @@ def annotate_runtime_source_scope(
     Unknown jobs remain unannotated rather than inheriting a label guess.
     """
     from vllm.ci.analyzer import _JOB_PREFIX_RE, _normalize_job_name
-    from vllm.pipelines import _job_queue
+    from vllm.pipelines import _job_queue, _physical_job_queue
 
     commit = str(build.get("commit") or "").strip().casefold()
     if not FULL_SHA.fullmatch(commit):
@@ -725,12 +725,14 @@ def annotate_runtime_source_scope(
         if not raw_queue:
             prefix = _JOB_PREFIX_RE.match(name)
             raw_queue = prefix.group(1) if prefix else ""
-        queue = pool(raw_queue)
+        # A gpu_size lane (amd_mi300_dpx_1) still runs on its source's bare pool.
+        queues = {pool(raw_queue), pool(_physical_job_queue(job) or raw_queue)}
         raw_step = job.get("step")
         step = raw_step if isinstance(raw_step, dict) else {}
         key = str(job.get("step_key") or step.get("key") or "").strip()
-        label_route = (_normalize_job_name(name, shard_bases=[]), queue)
-        cpu_only = ((key, queue) in keyed if key else label_route in labeled) or label_route in keyless_labeled
+        label = _normalize_job_name(name, shard_bases=[])
+        cpu_only = any(((key, queue) in keyed if key else (label, queue) in labeled)
+                       or (label, queue) in keyless_labeled for queue in queues)
         if cpu_only:
             job["source_no_gpu"] = True
         job["source_scope_commit"] = commit

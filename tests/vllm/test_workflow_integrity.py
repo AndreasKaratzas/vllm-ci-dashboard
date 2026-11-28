@@ -11,9 +11,11 @@ These tests ensure:
 import ast
 import base64
 import json
+import os
 import re
 import shutil
 import subprocess
+import sys
 import tomllib
 from pathlib import Path, PurePosixPath
 
@@ -775,6 +777,21 @@ def test_nonpublication_ci_excludes_live_snapshot_contracts() -> None:
     assert "pytest tests/ -m 'not live_data'" in text
     assert "pytest tests/ -m 'live_data'" not in text
     assert "live-data-audit" not in text
+
+
+@pytest.mark.parametrize("workflow", ["hourly-master.yml", "docker-builds.yml"])
+def test_gate_skipped_run_reports_skipped_by_gate(workflow, tmp_path) -> None:
+    """A gated run still concludes success, so its summary must say nothing ran."""
+    steps = next(iter(_load_workflow(workflow)["jobs"].values()))["steps"]
+    gate = next(step for step in steps if step.get("name") == "Report bounded request gate")
+    summary = tmp_path / "summary.md"
+    env = {**os.environ, "GITHUB_STEP_SUMMARY": str(summary),
+           "REQUEST_MODE": "success_gated", "AVAILABLE_AT": "2026-11-28T21:55:47Z"}
+    result = subprocess.run(["bash", "-e", "-c", gate["run"]], env=env, capture_output=True,
+                            text=True, timeout=5, check=True)
+    assert "::notice title=Skipped by gate::" in result.stdout
+    assert summary.read_text().startswith("### Skipped by gate\n")
+    assert "no publication (success_gated until 2026-11-28T21:55:47Z)" in summary.read_text()
 
 
 # ---------------------------------------------------------------------------
@@ -2495,6 +2512,80 @@ class TestHourlyMasterWorkflow:
         assert "private-token" not in artifact.read_text()
         assert "private-agent" not in artifact.read_text()
         assert len(artifact.read_bytes()) <= selector.SELECTION_DIAGNOSTICS_MAX_BYTES
+
+    def test_live_contract_failures_fall_back_only_their_collectible_surfaces(self, tmp_path):
+        """A failing workload_mapping contract must not refuse every other surface."""
+        steps = next(iter(_load_workflow("hourly-master.yml")["jobs"].values()))["steps"]
+        names = [step.get("name") for step in steps]
+        route = steps[names.index("Route candidate live snapshot contract failures")]
+        assert names.index("Route candidate live snapshot contract failures") < names.index("Select validated publication surfaces")
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "pytest").write_text(
+            "#!/bin/sh\nprintf 'queue_workload\\ndocker_builds\\nci_core\\nqueue_workload\\n'"
+            " >> \"$LIVE_DATA_FAILED_SURFACES_FILE\"\n"
+            "echo 'FAILED tests/vllm/test_data_schemas.py::TestWorkloadMapping::test_x'\nexit 1\n"
+        )
+        (bin_dir / "pytest").chmod(0o755)
+        recorded = tmp_path / "recorded"
+        helpers = tmp_path / "helpers.sh"
+        helpers.write_text(
+            'surface_is_current() { [ "$1" != ci_core ]; }\n'
+            f"record_surface_failure() {{ echo \"$1|$2\" >> {recorded}; }}\n"
+        )
+        env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "RUNNER_TEMP": str(tmp_path),
+               "PUBLICATION_COLLECTOR_HELPERS": str(helpers)}
+        result = subprocess.run(["bash", "-e", "-c", route["run"]], env=env, cwd=tmp_path,
+                                capture_output=True, text=True, timeout=10, check=True)
+        assert recorded.read_text() == "queue_workload|Live snapshot contract\n"
+        assert "docker_builds live contract failure is left to the strict live audit" in result.stdout
+
+    @staticmethod
+    def _run_ci_core_validation_step(tmp_path, final_errors):
+        steps = next(iter(_load_workflow("hourly-master.yml")["jobs"].values()))["steps"]
+        validation = next(step for step in steps if step.get("id") == "ci-core-validation")
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        report = json.dumps({"final_errors": final_errors})
+        (bin_dir / "python").write_text(
+            f"#!/bin/sh\n[ \"$1\" = - ] || exec {sys.executable} \"$@\"\ncat > /dev/null\n"
+            f"echo '{report}' > \"$RUNNER_TEMP/ci-core-validation.json\"\nexit 1\n"
+        )
+        (bin_dir / "python").chmod(0o755)
+        recorded = tmp_path / "recorded"
+        helpers = tmp_path / "helpers.sh"
+        helpers.write_text(
+            "surface_is_current() { return 0; }\n"
+            f"record_surface_failure() {{ printf '%s|' \"$1\" \"$2\" \"$3\" > {recorded}; cat \"$4\" >> {recorded}; }}\n"
+        )
+        env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "RUNNER_TEMP": str(tmp_path),
+               "GITHUB_OUTPUT": str(tmp_path / "out"), "PUBLICATION_COLLECTOR_HELPERS": str(helpers)}
+        result = subprocess.run(["bash", "-e", "-c", validation["run"]], env=env, cwd=tmp_path,
+                                capture_output=True, text=True, timeout=10, check=False)
+        return result, recorded
+
+    def test_current_ci_core_audit_failure_falls_back_only_ci_core(self, tmp_path):
+        """A CI-core audit error must not stop analytics and the final selector."""
+        result, recorded = self._run_ci_core_validation_step(tmp_path, [{
+            "code": "matrix-health-hardware-count",
+            "message": "mi300 matrix missing required groups: 37 vs ci_health 38",
+        }])
+        assert result.returncode == 0
+        # The explicit reason keeps keywords in the message from reclassifying it.
+        assert recorded.read_text() == (
+            'ci_core|Current CI core validation|1|{"reason_class": "command-error"}\n'
+            "error matrix-health-hardware-count: mi300 matrix missing required groups: 37 vs ci_health 38\n"
+        )
+
+    def test_current_ci_core_audit_tool_failure_stays_fatal(self, tmp_path):
+        """A crashed audit or missing report must fail the run, not hide as a fallback."""
+        result, recorded = self._run_ci_core_validation_step(tmp_path, [{
+            "code": "ci-core-audit-report-unavailable",
+            "message": "Current CI core validation failed without a usable JSON error report",
+        }])
+        assert result.returncode == 1
+        assert "did not produce a usable report" in result.stdout
+        assert not recorded.exists()
 
     @pytest.mark.parametrize("exit_code", [0, 1])
     def test_current_ci_core_workflow_writes_safe_artifact_and_preserves_actual_exit(self, tmp_path, monkeypatch, exit_code):

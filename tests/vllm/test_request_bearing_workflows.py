@@ -224,7 +224,7 @@ def test_gated_wakeups_cannot_publish_or_advance_buildkite_clock() -> None:
     assert "queue_generation == ''" in clock["if"]
     assert "success_gated" not in workflow["jobs"]["collect-and-deploy"].get("if", "")
     text = (WORKFLOWS / "hourly-master.yml").read_text(encoding="utf-8")
-    assert "Data collection made zero Buildkite requests" in text
+    assert "Data collection skipped by gate: no Buildkite requests" in text
     assert "success_gated deploy" not in text.casefold()
 
 
