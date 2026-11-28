@@ -1497,10 +1497,14 @@ jobs:
         if: >-
           inputs.dns_generation == '' && inputs.queue_generation == '' &&
           steps.request-attempt.outputs.request_mode != 'reserved'
-        run: >-
-          echo "Data collection made zero Buildkite requests:
-          ${{ steps.request-attempt.outputs.request_mode }} until
-          ${{ steps.request-attempt.outputs.available_at }}."
+        # The run still concludes success; say so where the run list links.
+        env:
+          REQUEST_MODE: ${{ steps.request-attempt.outputs.request_mode }}
+          AVAILABLE_AT: ${{ steps.request-attempt.outputs.available_at }}
+        run: |
+          MESSAGE="Data collection skipped by gate: no Buildkite requests and no publication ($REQUEST_MODE until $AVAILABLE_AT)."
+          echo "::notice title=Skipped by gate::$MESSAGE"
+          printf '### Skipped by gate\n\n%s\n' "$MESSAGE" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Prepare immutable runtime source cache key
         id: runtime-source-cache-key

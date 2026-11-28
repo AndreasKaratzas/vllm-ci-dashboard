@@ -779,6 +779,21 @@ def test_nonpublication_ci_excludes_live_snapshot_contracts() -> None:
     assert "live-data-audit" not in text
 
 
+@pytest.mark.parametrize("workflow", ["hourly-master.yml", "docker-builds.yml"])
+def test_gate_skipped_run_reports_skipped_by_gate(workflow, tmp_path) -> None:
+    """A gated run still concludes success, so its summary must say nothing ran."""
+    steps = next(iter(_load_workflow(workflow)["jobs"].values()))["steps"]
+    gate = next(step for step in steps if step.get("name") == "Report bounded request gate")
+    summary = tmp_path / "summary.md"
+    env = {**os.environ, "GITHUB_STEP_SUMMARY": str(summary),
+           "REQUEST_MODE": "success_gated", "AVAILABLE_AT": "2026-11-28T21:55:47Z"}
+    result = subprocess.run(["bash", "-e", "-c", gate["run"]], env=env, capture_output=True,
+                            text=True, timeout=5, check=True)
+    assert "::notice title=Skipped by gate::" in result.stdout
+    assert summary.read_text().startswith("### Skipped by gate\n")
+    assert "no publication (success_gated until 2026-11-28T21:55:47Z)" in summary.read_text()
+
+
 # ---------------------------------------------------------------------------
 # 3b. CI Collect workflow completeness
 # ---------------------------------------------------------------------------
