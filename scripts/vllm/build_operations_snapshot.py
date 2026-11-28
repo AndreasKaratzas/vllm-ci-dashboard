@@ -262,6 +262,21 @@ def _unavailable_publication(data_dir: Path) -> list[dict]:
     return rows
 
 
+def _apply_unavailable_publication(sources: dict, data_dir: Path) -> list[dict]:
+    """Null the clocks of sources owned by declared-unavailable surfaces.
+
+    A surface whose candidate and last-known-good data both failed the audit
+    has no trustworthy collection time; its sources say so explicitly.
+    """
+    unavailable = _unavailable_publication(data_dir)
+    for row in unavailable:
+        for name in row["sources"]:
+            if name in sources:
+                sources[name]["timestamp"] = None
+                sources[name]["unavailable_reason"] = UNAVAILABLE_SOURCE_REASON
+    return unavailable
+
+
 def _is_current_queue_snapshot(row: Any) -> bool:
     """Recognize the provenance-bearing queue schema used by the dashboard."""
     return (
@@ -4422,14 +4437,7 @@ def build_snapshot(data_dir: Path | str, generated_at: str | None = None) -> dic
     }
     if main_ci.get("unavailable_reason"):
         sources["main_ci"]["unavailable_reason"] = main_ci["unavailable_reason"]
-    # A surface whose candidate and last-known-good data both failed the audit
-    # has no trustworthy collection time; its sources say so explicitly.
-    unavailable = _unavailable_publication(data_dir)
-    for row in unavailable:
-        for name in row["sources"]:
-            if name in sources:
-                sources[name]["timestamp"] = None
-                sources[name]["unavailable_reason"] = UNAVAILABLE_SOURCE_REASON
+    unavailable = _apply_unavailable_publication(sources, data_dir)
     publication = {"publication": {"unavailable": unavailable}} if unavailable else {}
 
     return {

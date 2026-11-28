@@ -2140,6 +2140,83 @@ def test_queue_reconcile_publishes_with_old_contract_agent_health_unavailable(
     assert _outputs(outputs)["collection_required"] == "false"
 
 
+@pytest.mark.parametrize("refresh_only_surface", [None, "agent_health"])
+def test_unavailable_surface_is_readmitted_when_its_fresh_candidate_passes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    refresh_only_surface: str | None,
+) -> None:
+    """A clean candidate must not inherit the baseline's unavailable declaration.
+
+    The Operations builder nulls the clocks of surfaces that the on-disk
+    publication state declares unavailable, while the candidate audit does not
+    accept that declaration. A stale baseline state left on disk therefore
+    turned fresh data into `operations-source-timestamp` errors and kept the
+    surface unavailable on every run.
+    """
+    from vllm import build_operations_snapshot as operations
+
+    repo = tmp_path / "repo"
+    state_path = _write_unavailable_agent_health(
+        repo, since="2026-01-01T00:00:00Z", payload=b'{"contract":"old"}\n'
+    )
+    (repo / QUEUE_JOBS_RELATIVE).write_text('{"generation":"baseline"}\n')
+    _git(repo, "init")
+    _git(repo, "config", "user.email", "publication-test@example.com")
+    _git(repo, "config", "user.name", "Publication Test")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "published with agent health unavailable")
+    baseline = _git(repo, "rev-parse", "HEAD")
+    (repo / AGENT_HEALTH_RELATIVE).write_text('{"contract":"current"}\n')
+    operations_path = repo / "data/vllm/ci/operations_v2.json"
+
+    def rebuild_operations(root: Path) -> None:
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        sources = {"agent_health": {"timestamp": now, "timestamp_source": "generated_at"}}
+        operations._apply_unavailable_publication(sources, operations_path.parent)
+        operations_path.write_text(json.dumps({
+            "schema_version": 2,
+            "hardware_scope": "amd_mi_gpu",
+            "generated_at": now,
+            "sources": sources,
+        }))
+
+    class OperationsClockAudit(DashboardAudit):
+        def audit_publication_surface_files(self) -> None:
+            return None
+
+        def run(self):
+            self.fallback_surfaces()
+            self.audit_operations_v2()
+            self.report.findings[:] = [
+                finding for finding in self.report.findings
+                if finding.context.get("source") == "agent_health"
+            ]
+            self.accept_unavailable_surfaces()
+            return self.report
+
+    specs = {
+        "agent_health": SurfaceSpec(required_paths=(AGENT_HEALTH_RELATIVE,)),
+        "queue": SurfaceSpec(required_paths=(QUEUE_JOBS_RELATIVE,)),
+    }
+    for module in (selector_module, audit_module, surfaces_module):
+        monkeypatch.setattr(module, "SURFACE_SPECS", specs)
+    monkeypatch.setattr(selector_module, "DashboardAudit", OperationsClockAudit)
+    monkeypatch.setattr(selector_module, "_rebuild_operations", rebuild_operations)
+    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+
+    state = selector_module.select_publication(
+        repo, baseline, state_path, refresh_only_surface=refresh_only_surface
+    )
+
+    assert state["candidate_errors"] == []
+    assert state["mode"] == "current"
+    assert state["fallback_surfaces"] == []
+    assert "unavailable_surfaces" not in state
+    assert json.loads((repo / AGENT_HEALTH_RELATIVE).read_text()) == {"contract": "current"}
+    assert json.loads(operations_path.read_text())["sources"]["agent_health"]["timestamp"]
+
+
 def test_carried_unavailable_declaration_tracks_the_current_audit(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

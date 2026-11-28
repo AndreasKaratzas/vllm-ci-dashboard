@@ -3026,8 +3026,13 @@ def select_publication(
                 "source preflight produced a global or unrouted audit finding"
             )
 
+        # The Operations builder reads the on-disk state, which is still the
+        # baseline's. Replace it so a clean candidate does not inherit the
+        # previous run's unavailable declarations.
         if fallback:
             restore_active_fallback()
+        else:
+            _write_state(state_path, state)
 
         # Build the candidate read model after any command-level or parse-level
         # quarantine, then use the full cross-surface audit to discover semantic
