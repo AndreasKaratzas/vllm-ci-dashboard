@@ -130,6 +130,7 @@
         "data/vllm/ci/omni_surge_heuristic.json",
         "data/vllm/ci/quarantine.json",
         "data/vllm/ci/last_collected_at.txt",
+        "data/vllm/ci/view_count.json",
         "data/vllm/ci/public_projection_attestation.json"
       ]
     }
@@ -312,6 +313,10 @@
       "max_bytes": 16384
     },
     "last_collected_at": {
+      "group": "operational_misc",
+      "max_bytes": 1024
+    },
+    "view_count": {
       "group": "operational_misc",
       "max_bytes": 1024
     },

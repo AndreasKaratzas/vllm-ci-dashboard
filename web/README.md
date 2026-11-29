@@ -21,12 +21,13 @@ functions and the ports on the same real snapshot plus generated variants.
 
 ## View counter
 
-`config/view_counter.json` turns on a [GoatCounter](https://www.goatcounter.com)
-view count in the header, next to the data freshness chips (a "—" placeholder when the count cannot be loaded, e.g. when an ad blocker blocks goatcounter.com; just the number on narrow screens). With an empty `goatcounter_code` nothing is
-sent and the policy in `index.html` is unchanged. With a code set, the build adds
-`https://<code>.goatcounter.com` to `connect-src`, and the app counts the first
-load and each route change only on `site_url`: PR previews, local dev, tests and
-browser automation never count. GoatCounter sets no cookies. The header shows views over the last 7 days,
-from `/counter/TOTAL.json?start=week` (needs "Allow adding visitor counts on your website"
-in the GoatCounter site settings, cached up to four hours); if the request is
-blocked the count is just not shown.
+The header shows all-time visitors from an [Abacus](https://abacus.jasoncameron.dev)
+counter set in `config/view_counter.json` (no account or cookies; the build adds
+its API origin to `connect-src`). On `site_url` only, a browser's first visit
+calls `/hit` and stores `vllmDashCounted` in localStorage (sessionStorage or the
+page load when storage is unavailable); later visits call the read-only `/get`.
+PR previews, local dev, tests and browser automation never call the counter.
+Each canonical collection writes the total to `data/vllm/ci/view_count.json`
+(`scripts/vllm/collect_view_count.py`, best effort: a counter outage keeps the
+last value). The chip shows that snapshot until the live count arrives, or
+instead of it when the counter is blocked, and is hidden when neither loads.

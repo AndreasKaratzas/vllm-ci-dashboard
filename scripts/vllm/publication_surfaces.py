@@ -337,12 +337,14 @@ def fallback_dependency_closure(surfaces: Iterable[str]) -> frozenset[str]:
 
 # Static/publication-contract files that are deliberately not eligible for a
 # data fallback.  A defect in one of these remains a global hard failure.
+# The visitor-count snapshot keeps its own last value instead of falling back.
 GLOBAL_DATA_PATHS = frozenset({
     "data/site/projects.json",
     "data/vllm/ci/operations_v2.json",
     "data/vllm/ci/operations_v2.json.gz",
     "data/vllm/ci/operations_v2_manifest.json",
     "data/vllm/ci/publication_state.json",
+    "data/vllm/ci/view_count.json",
 })
 
 

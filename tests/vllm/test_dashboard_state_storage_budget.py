@@ -110,6 +110,7 @@ def test_allocations_compose_below_state_cap_with_headroom() -> None:
         "omni_surge_heuristic",
         "quarantine_report",
         "last_collected_at",
+        "view_count",
         "public_projection_attestation",
     )
     assert sum(
@@ -177,6 +178,7 @@ def test_runtime_writer_caps_match_the_shared_allocation() -> None:
         collect_capacity_monitor,
         collect_queue_lifecycle,
         collect_queue_snapshot,
+        collect_view_count,
         collect_workload_mapping,
         dashboard_state,
         github_home_bundle,
@@ -282,6 +284,7 @@ def test_runtime_writer_caps_match_the_shared_allocation() -> None:
         write_last_collected_at.LAST_COLLECTED_AT_MAX_BYTES
         == writers["last_collected_at"].max_bytes
     )
+    assert collect_view_count.VIEW_COUNT_MAX_BYTES == writers["view_count"].max_bytes
     assert github_home_bundle.HOME_BUNDLE_MAX_BYTES == groups["github_home"].max_bytes
     assert github_home_bundle.HOME_COMPONENT_MAX_BYTES == {
         "projects": writers["github_home_projects"].max_bytes,

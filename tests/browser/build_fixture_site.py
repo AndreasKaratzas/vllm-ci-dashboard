@@ -27,6 +27,7 @@ from vllm import build_operations_snapshot as operations  # noqa: E402
 from vllm import build_test_group_parity as parity  # noqa: E402
 from vllm import collect_agent_health as agents  # noqa: E402
 from vllm import collect_amd_test_matrix as matrix  # noqa: E402
+from vllm import collect_view_count as view_count  # noqa: E402
 from vllm.ci import docker_builds  # noqa: E402
 from vllm.ci.nightly_latency import build_current_nightly_latency  # noqa: E402
 from vllm.ci.reliability_history import build_all_main_reliability  # noqa: E402
@@ -483,6 +484,11 @@ def seed_current_ci(data_dir: Path) -> None:
     )
     write_json(data_dir / "agent_health.json", generation["payload"])
     (data_dir / "docker_builds.json").write_bytes(docker_builds.serialize_public(docker_builds_payload()))
+    view_count.snapshot(
+        data_dir / "view_count.json",
+        fetch=lambda _url: b'{"value": 7}',
+        now=datetime.fromisoformat(GENERATED_AT.replace("Z", "+00:00")),
+    )
 
 
 def main() -> None:
