@@ -39,6 +39,13 @@ test.describe('Home', () => {
     expect(errors).toEqual([]);
   });
 
+  test('the header shows the published all-time visitor snapshot', async ({ page }) => {
+    await page.goto('/');
+    const chip = page.locator('header [data-slot=view-count]');
+    await expect(chip).toHaveAttribute('data-state', 'snapshot');
+    await expect(chip).toHaveText(/^\s*7\s*visitors\s*$/);
+  });
+
   test('a count opens just its job variants', async ({ page }) => {
     await page.goto('/');
     const first = page.getByTestId('nightly-table').locator('tbody tr').first();

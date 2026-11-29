@@ -17,15 +17,14 @@ function cacheBustEntries(): Plugin {
   }
 }
 
-// Allows the configured GoatCounter site in connect-src; with no code the
-// policy is unchanged.
+// Allows the configured visitor counter API in connect-src.
 function viewCounterCsp(): Plugin {
-  const { goatcounter_code: code } = JSON.parse(readFileSync(`${CONFIG_DIR}/view_counter.json`, 'utf8'))
+  const { api } = JSON.parse(readFileSync(`${CONFIG_DIR}/view_counter.json`, 'utf8'))
+  const origin = new URL(api).origin
   return {
     name: 'view-counter-csp',
     transformIndexHtml(html) {
-      if (!/^[a-z0-9-]+$/.test(code)) return html
-      return html.replace(/(connect-src [^;"]*)/, `$1 https://${code}.goatcounter.com`)
+      return html.replace(/(connect-src [^;"]*)/, `$1 ${origin}`)
     },
   }
 }

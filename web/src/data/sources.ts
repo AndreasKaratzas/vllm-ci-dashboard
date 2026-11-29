@@ -135,6 +135,12 @@ export const DATASETS = {
     validate: assertDockerBuilds,
     surface: 'docker_builds',
   },
+  // All-time visitor total snapshotted by the collection; the header chip's fallback.
+  view_count: {
+    paths: [`${CI}view_count.json`],
+    refresh: COLLECTOR_RUN,
+    publishedAt: generatedAt,
+  },
   // The main pulse's newer-than-collection incident observations; no Pages copy exists.
   main_pulse: {
     paths: [MAIN_PULSE_LIVE],

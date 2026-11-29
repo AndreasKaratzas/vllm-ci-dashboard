@@ -1,66 +1,124 @@
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { mount } from '@vue/test-utils'
 import ViewCount from '@/components/layout/ViewCount.vue'
-import { counterOrigin, fetchWeeklyViews, trackViews } from '@/data/viewCounter'
-import { defineComponent, h } from 'vue'
-import { createMemoryHistory, createRouter } from 'vue-router'
+import { COUNTED_FLAG, counterBase, fetchLiveVisitors, resetCountedForTests } from '@/data/viewCounter'
 import { settle } from './components/support'
 
-const config = { goatcounter_code: 'vllm-ci', site_url: 'https://andreaskaratzas.github.io/vllm-ci-dashboard/' }
+const config = {
+  api: 'https://abacus.jasoncameron.dev',
+  namespace: 'andreaskaratzas-vllm-ci-dashboard',
+  key: 'visitors',
+  site_url: 'https://andreaskaratzas.github.io/vllm-ci-dashboard/',
+}
 const live = { origin: 'https://andreaskaratzas.github.io', pathname: '/vllm-ci-dashboard/' }
+const BASE = 'https://abacus.test/{action}/ns/visitors'
+
+/** Fake fetch answering the Abacus counter and the published snapshot; records every URL. */
+function stubFetch({ counter, snapshot }: { counter?: unknown; snapshot?: unknown }) {
+  const asked: string[] = []
+  const reply = (body: unknown) => {
+    if (body instanceof Error) throw body
+    return body === undefined ? new Response('', { status: 404 }) : new Response(JSON.stringify(body))
+  }
+  const fetcher = vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input)
+    asked.push(url.replace(/\?_health=.*$/, ''))
+    return reply(url.includes('view_count.json') ? snapshot : counter)
+  })
+  vi.stubGlobal('fetch', fetcher)
+  return asked
+}
+
+async function chip(counter: string | null = BASE) {
+  const wrapper = mount(ViewCount, { props: { counter } })
+  await settle()
+  return wrapper.find('[data-slot=view-count]')
+}
+
+beforeEach(() => {
+  localStorage.clear()
+  sessionStorage.clear()
+  resetCountedForTests()
+})
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+  vi.restoreAllMocks()
+})
 
 describe('view counter', () => {
-  it('counts only the published site, never previews, local dev, automation or an unset code', () => {
-    expect(counterOrigin(live, config)).toBe('https://vllm-ci.goatcounter.com')
-    expect(counterOrigin({ ...live, pathname: '/vllm-ci-dashboard/index.html' }, config)).toBe('https://vllm-ci.goatcounter.com')
-    expect(counterOrigin({ ...live, pathname: '/vllm-ci-dashboard/pr-preview/pr-12/' }, config)).toBeNull()
-    expect(counterOrigin({ origin: 'http://127.0.0.1:4173', pathname: '/' }, config)).toBeNull()
-    expect(counterOrigin(live, config, true)).toBeNull()
-    expect(counterOrigin(live, { ...config, goatcounter_code: '' })).toBeNull()
+  it('counts only on the published site, never previews, local dev, automation or an unsafe key', () => {
+    const base = 'https://abacus.jasoncameron.dev/{action}/andreaskaratzas-vllm-ci-dashboard/visitors'
+    expect(counterBase(live, config)).toBe(base)
+    expect(counterBase({ ...live, pathname: '/vllm-ci-dashboard/index.html' }, config)).toBe(base)
+    expect(counterBase({ ...live, pathname: '/vllm-ci-dashboard/pr-preview/pr-12/' }, config)).toBeNull()
+    expect(counterBase({ origin: 'http://127.0.0.1:4173', pathname: '/' }, config)).toBeNull()
+    expect(counterBase(live, config, true)).toBeNull()
+    expect(counterBase(live, { ...config, key: '../x' })).toBeNull()
   })
 
-  it('counts the first load and route changes, not query-only filter changes', async () => {
-    const Blank = defineComponent({ render: () => h('div') })
-    const router = createRouter({
-      history: createMemoryHistory(),
-      routes: [
-        { path: '/', component: Blank },
-        { path: '/health', component: Blank },
-      ],
-    })
-    const sent: URL[] = []
-    trackViews(router, 'https://vllm-ci.goatcounter.com', (url) => sent.push(new URL(url)))
-    for (const path of ['/', '/health', '/health?view=parity', '/']) await router.push(path)
-    expect(sent.map((url) => url.searchParams.get('p'))).toEqual(['/', '/health', '/'])
-    expect(sent.every((url) => url.href.startsWith('https://vllm-ci.goatcounter.com/count?'))).toBe(true)
+  it('hits the counter once per browser, then only reads it', async () => {
+    const asked = stubFetch({ counter: { value: 8 } })
+    expect(await fetchLiveVisitors(BASE)).toBe(8)
+    expect(localStorage.getItem(COUNTED_FLAG)).toBe('1')
+    resetCountedForTests()
+    expect(await fetchLiveVisitors(BASE)).toBe(8)
+    expect(asked).toEqual(['https://abacus.test/hit/ns/visitors', 'https://abacus.test/get/ns/visitors'])
   })
 
-  it('shows the weekly count and hides itself when the counter API is blocked or malformed', async () => {
-    const ok = (body: unknown) => (async () => new Response(JSON.stringify(body))) as typeof fetch
-    const asked: string[] = []
-    await fetchWeeklyViews('https://x.goatcounter.com', (async (url: string) => {
-      asked.push(url)
-      return new Response(JSON.stringify({ count: '7' }))
-    }) as unknown as typeof fetch)
-    expect(asked).toEqual(['https://x.goatcounter.com/counter/TOTAL.json?start=week'])
-    expect(await fetchWeeklyViews('https://x.goatcounter.com', ok({ count: '1,234' }))).toBe('1,234')
-    expect(await fetchWeeklyViews('https://x.goatcounter.com', ok({ count: '<b>' }))).toBeNull()
-    expect(await fetchWeeklyViews('https://x.goatcounter.com', (async () => new Response('', { status: 403 })) as typeof fetch)).toBeNull()
-    expect(await fetchWeeklyViews('https://x.goatcounter.com', (async () => { throw new TypeError('blocked') }) as typeof fetch)).toBeNull()
+  it('retries the hit on a later visit when the first one failed', async () => {
+    const asked = stubFetch({ counter: new TypeError('blocked') })
+    expect(await fetchLiveVisitors(BASE)).toBeNull()
+    expect(localStorage.getItem(COUNTED_FLAG)).toBeNull()
+    stubFetch({ counter: { value: '9' } })
+    expect(await fetchLiveVisitors(BASE)).toBeNull()
+    expect(asked).toEqual(['https://abacus.test/hit/ns/visitors'])
+  })
 
-    vi.stubGlobal('fetch', ok({ count: '1,234' }))
-    const shown = mount(ViewCount, { props: { origin: 'https://x.goatcounter.com' } })
-    await settle()
-    expect(shown.find('[data-slot=view-count]').text().replace(/\s+/g, ' ')).toBe('1,234 views this week')
-    vi.stubGlobal('fetch', async () => {
-      throw new TypeError('blocked')
+  it('counts at most once per page load when storage is unavailable', async () => {
+    vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+      throw new DOMException('denied', 'SecurityError')
     })
-    const blocked = mount(ViewCount, { props: { origin: 'https://x.goatcounter.com' } })
-    await settle()
-    const placeholder = blocked.find('[data-slot=view-count]')
-    expect(placeholder.attributes('data-state')).toBe('unavailable')
-    expect(placeholder.text()).toContain('—')
-    expect(mount(ViewCount, { props: { origin: null } }).find('[data-slot=view-count]').exists()).toBe(false)
-    vi.unstubAllGlobals()
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new DOMException('denied', 'SecurityError')
+    })
+    const asked = stubFetch({ counter: { value: 8 } })
+    expect(await fetchLiveVisitors(BASE)).toBe(8)
+    expect(await fetchLiveVisitors(BASE)).toBe(8)
+    expect(asked).toEqual(['https://abacus.test/hit/ns/visitors', 'https://abacus.test/get/ns/visitors'])
+  })
+
+  it('shows the live all-time total over the published snapshot', async () => {
+    stubFetch({ counter: { value: 1234 }, snapshot: { visitors: 1200 } })
+    const shown = await chip()
+    expect(shown.text().replace(/\s+/g, ' ')).toBe('1,234 visitors')
+    expect(shown.attributes('data-state')).toBe('live')
+  })
+
+  it('falls back to the published snapshot when the counter is blocked or malformed', async () => {
+    stubFetch({ counter: new TypeError('blocked'), snapshot: { visitors: 1200 } })
+    const blocked = await chip()
+    expect(blocked.text().replace(/\s+/g, ' ')).toBe('1,200 visitors')
+    expect(blocked.attributes('data-state')).toBe('snapshot')
+    expect(blocked.attributes('title')).toContain('could not be loaded')
+
+    stubFetch({ counter: { value: -1 }, snapshot: { visitors: 1200 } })
+    expect((await chip()).text()).toContain('1,200')
+  })
+
+  it('reads only the snapshot off the published site', async () => {
+    const asked = stubFetch({ counter: { value: 1234 }, snapshot: { visitors: 1200 } })
+    const offSite = await chip(null)
+    expect(offSite.text()).toContain('1,200')
+    expect(offSite.attributes('title')).toContain('last data publication')
+    expect(offSite.attributes('title')).not.toContain('could not be loaded')
+    expect(asked).toEqual([expect.stringMatching(/data\/vllm\/ci\/view_count\.json$/)])
+  })
+
+  it('hides the chip instead of a placeholder when neither count is available', async () => {
+    stubFetch({ counter: new TypeError('blocked') })
+    expect((await chip()).exists()).toBe(false)
+    stubFetch({ counter: { value: 'x' }, snapshot: { visitors: null } })
+    expect((await chip()).exists()).toBe(false)
   })
 })

@@ -2297,6 +2297,15 @@ jobs:
           steps.request-attempt.outputs.request_mode == 'reserved'
         run: python scripts/vllm/write_last_collected_at.py
 
+      # Best effort: a counter outage keeps the last published total.
+      - name: Snapshot all-time visitor count
+        if: >-
+          inputs.dns_generation == '' && inputs.queue_generation == '' &&
+          steps.request-attempt.outputs.request_mode == 'reserved'
+        continue-on-error: true
+        timeout-minutes: 2
+        run: python scripts/vllm/collect_view_count.py
+
       - name: Rebuild v2 operations snapshot with selected watcher state
         if: >-
           inputs.dns_generation != '' ||

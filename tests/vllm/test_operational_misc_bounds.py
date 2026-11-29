@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 import collect_ci
-from vllm import omni_surge_watcher
+from vllm import collect_view_count, omni_surge_watcher
 from vllm import select_publication_surfaces as selector
 from vllm import write_last_collected_at
 from vllm.bounded_json import pretty_json_bytes
@@ -269,6 +269,68 @@ def test_timestamp_writer_is_atomic_canonical_and_preserves_lkg(tmp_path) -> Non
             max_bytes=1,
         )
     assert output.read_text() == "2026-09-01T12:34:56Z\n"
+
+
+def test_view_count_snapshot_reads_only_get_and_keeps_lkg_on_failure(
+    tmp_path,
+) -> None:
+    """An Abacus outage or bad reply must leave the published total in place."""
+    output = tmp_path / "view_count.json"
+    asked: list[str] = []
+
+    def fetch(body: bytes):
+        def get(url: str) -> bytes:
+            asked.append(url)
+            return body
+        return get
+
+    def down(url: str) -> bytes:
+        raise OSError("connection refused")
+
+    written = collect_view_count.snapshot(
+        output,
+        fetch=fetch(b'{"value": 42}'),
+        now=collect_view_count.datetime(2026, 11, 29, 12, tzinfo=collect_view_count.timezone.utc),
+    )
+    assert written == 42
+    assert asked == [
+        "https://abacus.jasoncameron.dev/get/andreaskaratzas-vllm-ci-dashboard/visitors"
+    ]
+    published = output.read_bytes()
+    assert json.loads(published) == {
+        "schema_version": 1,
+        "generated_at": "2026-11-29T12:00:00Z",
+        "visitors": 42,
+    }
+    assert len(published) <= collect_view_count.VIEW_COUNT_MAX_BYTES
+
+    for failing in (
+        down,
+        fetch(b"<html>"),
+        fetch(b'{"value": -1}'),
+        fetch(b'{"value": true}'),
+        fetch(b"[]"),
+        fetch(b" " * (collect_view_count.MAX_RESPONSE_BYTES + 1)),
+    ):
+        assert collect_view_count.snapshot(output, fetch=failing) is None
+        assert output.read_bytes() == published
+
+    missing = tmp_path / "absent.json"
+    assert collect_view_count.snapshot(missing, fetch=down) is None
+    assert not missing.exists()
+
+
+def test_view_count_snapshot_is_optional_and_never_blocks_publication() -> None:
+    manifest = json.loads((ROOT / "config/public_data_manifest.json").read_text())
+    workflow = (ROOT / ".github/workflows/hourly-master.yml").read_text()
+    step = workflow.split("- name: Snapshot all-time visitor count", 1)[1]
+    step = step.split("\n      - name:", 1)[0]
+
+    assert "vllm/ci/view_count.json" in manifest["optional_files"]
+    assert "vllm/ci/view_count.json" not in manifest["required_files"]
+    assert "continue-on-error: true" in step
+    assert "run: python scripts/vllm/collect_view_count.py" in step
+    assert "/hit/" not in (ROOT / "scripts/vllm/collect_view_count.py").read_text()
 
 
 def test_current_fixed_shape_controls_fit_their_independent_caps() -> None:
