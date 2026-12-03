@@ -681,7 +681,11 @@ def annotate_runtime_source_scope(
     retained; this annotation describes the immutable execution definition.
     Unknown jobs remain unannotated rather than inheriting a label guess.
     """
-    from vllm.ci.analyzer import _JOB_PREFIX_RE, _normalize_job_name
+    from vllm.ci.analyzer import (
+        _JOB_PREFIX_RE,
+        _amd_declared_label_signature,
+        _normalize_job_name,
+    )
     from vllm.pipelines import _job_queue, _physical_job_queue
 
     commit = str(build.get("commit") or "").strip().casefold()
@@ -708,6 +712,10 @@ def annotate_runtime_source_scope(
     def pool(value: Any) -> str:
         return str(value or "").strip().casefold().removeprefix("amd_")
 
+    def family(value: str) -> str:
+        match = re.match(r"mi\d+b?(?=_|$)", value)
+        return match.group() if match else ""
+
     keyed = {(route["key"], route["agent_pool"]) for route in index["cpu_routes"] if route["key"]}
     labeled = {(route["label"], route["agent_pool"]) for route in index["cpu_routes"] if route["label"]}
     keyless_labeled = {(route["label"], route["agent_pool"]) for route in index["cpu_routes"]
@@ -733,6 +741,14 @@ def annotate_runtime_source_scope(
         label = _normalize_job_name(name, shard_bases=[])
         cpu_only = any(((key, queue) in keyed if key else (label, queue) in labeled)
                        or (label, queue) in keyless_labeled for queue in queues)
+        if not cpu_only and key:
+            # ci-infra can reroute a step inside its architecture (MI300 DPX on
+            # amd_mi300_1); the exact key and the label's own pool still pin it.
+            _, platform, hardware, _ = _amd_declared_label_signature(name)
+            declared = hardware.replace(" ", "_")
+            cpu_only = (platform == "amd" and bool(family(declared))
+                        and (key, declared) in keyed
+                        and any(family(queue) == family(declared) for queue in queues))
         if cpu_only:
             job["source_no_gpu"] = True
         job["source_scope_commit"] = commit

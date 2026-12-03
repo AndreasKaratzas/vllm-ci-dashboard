@@ -66,6 +66,23 @@ def test_literal_number_is_not_alias_for_an_unrelated_gpu_step():
     assert "source_no_gpu" not in rows[1]
 
 
+@pytest.mark.parametrize("queue,key,excluded", [
+    ("amd_mi300_dpx", "amd-abi-audit", True),
+    ("amd_mi300_1", "amd-abi-audit", True),
+    ("amd_mi355_1", "amd-abi-audit", False),
+    ("amd_mi300_1", "amd-other-step", False),
+])
+def test_keyed_cpu_route_survives_a_reroute_inside_its_architecture(queue, key, excluded):
+    """ci-infra #956 ran MI300 DPX steps on amd_mi300_1; a CPU step stayed CPU."""
+    step = {"label": ":amd: (MI300 DPX) ABI Audit", "key": "amd-abi-audit",
+            "device": "mi300_dpx", "no_gpu": True}
+    index = source.runtime_scope_index(snapshot(step))
+    row = {"id": "job-1", "name": ":amd: (MI300 DPX) ABI Audit", "step_key": key,
+           "agent_query_rules": [f"queue={queue}"]}
+    annotated = source.annotate_runtime_source_scope({"commit": PIN, "jobs": [row]}, scope_index=index)
+    assert annotated["jobs"][0].get("source_no_gpu", False) is excluded
+
+
 def test_source_parallel_expansion_is_bounded_and_checks_each_gpu_collision():
     gpu = {"label": ":amd: (MI300) CPU Audit 1", "device": "mi300_1"}
     index = source.runtime_scope_index(snapshot(cpu("CPU Audit %N", parallelism=2), gpu))
