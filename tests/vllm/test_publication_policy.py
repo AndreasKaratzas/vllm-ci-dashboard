@@ -408,12 +408,18 @@ def test_no_legacy_oversized_pages_ceiling_remains() -> None:
         ROOT / "docs",
         ROOT / "scripts",
     )
-    excluded = ROOT / "scripts/vllm/collect_queue_lifecycle.py"
+    # render.py rewrites the two dashboards from upstream PR and issue titles on
+    # every collection, so their text is not source this repository controls.
+    excluded = {
+        ROOT / "scripts/vllm/collect_queue_lifecycle.py",
+        ROOT / "dashboards/pr-tracker.md",
+        ROOT / "dashboards/weekly-digest.md",
+    }
     forbidden = ("384 * 1024 * 1024", "402653184", "384 MiB", "384MiB")
     violations: list[str] = []
     for root in roots:
         for path in root.rglob("*"):
-            if path == excluded or path.suffix not in {".json", ".md", ".py", ".yaml", ".yml"}:
+            if path in excluded or path.suffix not in {".json", ".md", ".py", ".yaml", ".yml"}:
                 continue
             text = path.read_text(encoding="utf-8")
             for token in forbidden:
