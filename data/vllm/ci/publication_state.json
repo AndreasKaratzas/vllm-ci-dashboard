@@ -1,0 +1,275 @@
+{
+  "schema_version": 2,
+  "surface_contract_version": 9,
+  "generated_at": "2026-12-05T14:32:47Z",
+  "baseline_ref": "9362402bd3c11793b45e25e4f9c6b274d78b7260",
+  "mode": "mixed",
+  "degraded_surfaces": [
+    "agent_health",
+    "ci_analytics",
+    "ci_core",
+    "docker_builds",
+    "queue_capacity",
+    "queue_omni",
+    "queue_workload"
+  ],
+  "fresh_degraded_surfaces": [
+    "docker_builds"
+  ],
+  "fallback_surfaces": [
+    "agent_health",
+    "ci_analytics",
+    "ci_core",
+    "queue_capacity",
+    "queue_omni",
+    "queue_workload"
+  ],
+  "degraded_since": {
+    "agent_health": "2026-12-04T23:22:01Z",
+    "ci_analytics": "2026-12-04T23:22:01Z",
+    "ci_core": "2026-12-04T23:22:01Z",
+    "docker_builds": "2026-12-04T22:32:03Z",
+    "queue_capacity": "2026-12-04T23:02:42Z",
+    "queue_omni": "2026-12-04T23:22:01Z",
+    "queue_workload": "2026-12-04T23:02:42Z"
+  },
+  "fallback_since": {
+    "agent_health": "2026-12-04T23:22:01Z",
+    "ci_analytics": "2026-12-04T23:22:01Z",
+    "ci_core": "2026-12-04T23:22:01Z",
+    "queue_capacity": "2026-12-04T23:02:42Z",
+    "queue_omni": "2026-12-04T23:22:01Z",
+    "queue_workload": "2026-12-04T23:02:42Z"
+  },
+  "fallback_max_age_hours": 36,
+  "collector_failures": [],
+  "collector_failure_streaks": {},
+  "collector_incident_policy": {
+    "alert": true,
+    "reason": "non-collector-publication-finding",
+    "transient_persistence_runs_required": 2,
+    "max_observed_streak": 0
+  },
+  "incident_policy": {
+    "alert": true,
+    "reason": "non-collector-publication-finding",
+    "transient_persistence_runs_required": 2,
+    "max_observed_streak": 0
+  },
+  "upstream_retry_observations": [],
+  "upstream_retry_streaks": {},
+  "restored_paths": {
+    "agent_health": [
+      "data/vllm/ci/agent_health.json",
+      "data/vllm/ci/agent_health/infra_failures.jsonl",
+      "data/vllm/ci/agent_health/node_days.jsonl"
+    ],
+    "ci_analytics": [
+      "data/vllm/ci/analytics.json"
+    ],
+    "ci_core": [
+      "data/vllm/ci/amd_test_matrix.json",
+      "data/vllm/ci/ci_health.json",
+      "data/vllm/ci/config_parity.json",
+      "data/vllm/ci/failure_trends.json",
+      "data/vllm/ci/flaky_tests.json",
+      "data/vllm/ci/quarantine.json",
+      "data/vllm/ci/shard_base_catalog.json",
+      "data/vllm/ci/shard_bases.json",
+      "data/vllm/ci/test_group_parity.json",
+      "data/vllm/ci/test_results/2026-11-27_amd.jsonl",
+      "data/vllm/ci/test_results/2026-11-28_amd.jsonl",
+      "data/vllm/ci/test_results/2026-11-29_amd.jsonl",
+      "data/vllm/ci/test_results/2026-11-30_amd.jsonl",
+      "data/vllm/ci/test_results/2026-12-01_amd.jsonl",
+      "data/vllm/ci/test_results/2026-12-02_amd.jsonl",
+      "data/vllm/ci/test_results/2026-12-03_amd.jsonl",
+      "data/vllm/ci/test_results/2026-12-04_amd.jsonl",
+      "data/vllm/ci/test_results/retention.json",
+      "data/vllm/test_results.json"
+    ],
+    "queue_capacity": [
+      "data/vllm/ci/capacity_monitor.json"
+    ],
+    "queue_omni": [
+      "data/vllm/ci/omni_surge_heuristic.json"
+    ],
+    "queue_workload": [
+      "data/vllm/ci/workload_mapping.json"
+    ]
+  },
+  "restored_manifest": {
+    "agent_health": {
+      "data/vllm/ci/agent_health.json": {
+        "bytes": 2419154,
+        "sha256": "93bda51a2a64686eb2218cf900f144c167c7497ca1e9e769b511861fb56bb961"
+      },
+      "data/vllm/ci/agent_health/infra_failures.jsonl": {
+        "bytes": 1111290,
+        "sha256": "6d3a66904a8fd8d21179db04d273581f2582f6739f7381901137c0ee91d70908"
+      },
+      "data/vllm/ci/agent_health/node_days.jsonl": {
+        "bytes": 1098074,
+        "sha256": "72d9cd29743f162d666bf7f936acfb9201a98f76d114cdfc7f07d4026707d010"
+      }
+    },
+    "ci_analytics": {
+      "data/vllm/ci/analytics.json": {
+        "bytes": 30062962,
+        "sha256": "ace53260214ee62d0da58059a3cd94b4f9cd522d43ea811906262ea8d7349682"
+      }
+    },
+    "ci_core": {
+      "data/vllm/ci/amd_test_matrix.json": {
+        "bytes": 1888983,
+        "sha256": "d7f0fad401579db2704539de46fc1e21437618f0f6d22b78a20d84c315748c46"
+      },
+      "data/vllm/ci/ci_health.json": {
+        "bytes": 31180,
+        "sha256": "caef40a32a52fe4149ffdf651d053940df6fc6b289c14fe05c0089919db17abf"
+      },
+      "data/vllm/ci/config_parity.json": {
+        "bytes": 1051010,
+        "sha256": "3848fa856bc24d7fef87ddfd679cdc64eec68f0a0357f54bb23f214bed123ae5"
+      },
+      "data/vllm/ci/failure_trends.json": {
+        "bytes": 2154,
+        "sha256": "9c5b57dd7fd4fa0b7519b9e4e8ae344d93832d9445d58869241552ffd113354c"
+      },
+      "data/vllm/ci/flaky_tests.json": {
+        "bytes": 404,
+        "sha256": "f4bfaa05978e28cc8e27d9b066998387f74a7de61a6f95e881c1eb88059e970b"
+      },
+      "data/vllm/ci/quarantine.json": {
+        "bytes": 639,
+        "sha256": "a0b4664bec9374fd2e37c96f6cf49dd78a6e7958d4bb5d5486678ac7df34bb9d"
+      },
+      "data/vllm/ci/shard_base_catalog.json": {
+        "bytes": 26604,
+        "sha256": "4d9259e3ca976d07b9e1671e5bc805502868531225b99016ab6eea9727fd5757"
+      },
+      "data/vllm/ci/shard_bases.json": {
+        "bytes": 3,
+        "sha256": "37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570"
+      },
+      "data/vllm/ci/test_group_parity.json": {
+        "bytes": 514611,
+        "sha256": "6055b5a967ed4ddffca79f4ac441bd634925ba19933895217fcbca722e626f9d"
+      },
+      "data/vllm/ci/test_results/2026-11-27_amd.jsonl": {
+        "bytes": 276819,
+        "sha256": "1d048448d04e277fe5766416d8d903f761d3f3a21c6a0436c9e3e77c7b8c17a6"
+      },
+      "data/vllm/ci/test_results/2026-11-28_amd.jsonl": {
+        "bytes": 426320,
+        "sha256": "940ac5ac5fa5e3c42a2d48c58ffd8dbda64c3a93f1b0a53056552263cd58bc2a"
+      },
+      "data/vllm/ci/test_results/2026-11-29_amd.jsonl": {
+        "bytes": 431121,
+        "sha256": "ae883b4c5416b86120ad5a665390d51c84b0c4b0b676f8560b4abc035a09cc42"
+      },
+      "data/vllm/ci/test_results/2026-11-30_amd.jsonl": {
+        "bytes": 429430,
+        "sha256": "56c487a5806718d618486287adbfd28ba5033c0dfbedb88c7b9075a3a81e600a"
+      },
+      "data/vllm/ci/test_results/2026-12-01_amd.jsonl": {
+        "bytes": 431598,
+        "sha256": "65e0923a4535688d8f969c0e33143fa43012daeaa24c77dd96ae902f03d1f4c6"
+      },
+      "data/vllm/ci/test_results/2026-12-02_amd.jsonl": {
+        "bytes": 429473,
+        "sha256": "c85734b7180b5249c6c57a3d9372eec45f8f5f65403105bc099f597fc5e4c57d"
+      },
+      "data/vllm/ci/test_results/2026-12-03_amd.jsonl": {
+        "bytes": 421618,
+        "sha256": "4201326a175101d610917e20fb399668c079afec00d951bd126b7cb56a6ed45e"
+      },
+      "data/vllm/ci/test_results/2026-12-04_amd.jsonl": {
+        "bytes": 434693,
+        "sha256": "e47e334f59f235ec2516c8cabeb61b84fa81521a1904bf4e2ce5ad36cf5462fa"
+      },
+      "data/vllm/ci/test_results/retention.json": {
+        "bytes": 315,
+        "sha256": "c541306abc0778ac46176bf816f0847ddac356197f5501d58c2961a9f4b7d001"
+      },
+      "data/vllm/test_results.json": {
+        "bytes": 761,
+        "sha256": "5bc6ae4a6e6909b2ceae84bed6fb9fd0e3722733744d4e40a7211a4d7244676c"
+      }
+    },
+    "queue_capacity": {
+      "data/vllm/ci/capacity_monitor.json": {
+        "bytes": 277950,
+        "sha256": "6fa3196d67b349be688697bfba1efbd56e4a4f1dad744524e132723cb5f2380f"
+      }
+    },
+    "queue_omni": {
+      "data/vllm/ci/omni_surge_heuristic.json": {
+        "bytes": 960,
+        "sha256": "d76e2e8b5f7e5b083527316e1e684b812cee665567d4237b9d7862c78ad9a1a2"
+      }
+    },
+    "queue_workload": {
+      "data/vllm/ci/workload_mapping.json": {
+        "bytes": 952239,
+        "sha256": "27d9e6c7135b58cc3856f37bdd02ad94ba16aed79ac346c8850d353257bdf4f7"
+      }
+    }
+  },
+  "final_errors": [],
+  "candidate_errors": [],
+  "final_degradations": [
+    {
+      "severity": "degradation",
+      "code": "docker-builds-stale",
+      "message": "Docker builds source is 22.2h old; maximum is 6h",
+      "path": "data/vllm/ci/docker_builds.json",
+      "surfaces": [
+        "docker_builds"
+      ]
+    }
+  ],
+  "candidate_degradations": [
+    {
+      "severity": "degradation",
+      "code": "docker-builds-stale",
+      "message": "Docker builds source is 22.2h old; maximum is 6h",
+      "path": "data/vllm/ci/docker_builds.json",
+      "surfaces": [
+        "docker_builds"
+      ]
+    }
+  ],
+  "publication_retention": {
+    "policy": "exact_recovery_controls_then_priority_diagnostic_rows_v1",
+    "max_bytes": 65536,
+    "complete_relative_to_source": true,
+    "recovery_controls_complete": true,
+    "diagnostic_findings": {
+      "final_errors": {
+        "source": 0,
+        "published": 0,
+        "omitted": 0,
+        "complete": true
+      },
+      "candidate_errors": {
+        "source": 0,
+        "published": 0,
+        "omitted": 0,
+        "complete": true
+      },
+      "final_degradations": {
+        "source": 1,
+        "published": 1,
+        "omitted": 0,
+        "complete": true
+      },
+      "candidate_degradations": {
+        "source": 1,
+        "published": 1,
+        "omitted": 0,
+        "complete": true
+      }
+    }
+  }
+}
