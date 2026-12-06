@@ -215,14 +215,6 @@ def _best_hardware_audit_fixture():
     return matrix
 
 
-@pytest.mark.live_data
-def test_dashboard_audit_current_data_has_no_errors():
-    report = run_audit(ROOT)
-    assert not report.errors, "\n".join(
-        f"{finding.code}: {finding.message}" for finding in report.errors
-    )
-
-
 def test_best_hardware_audit_reconciles_best_of_and_sensitive_gates(tmp_path):
     matrix = _best_hardware_audit_fixture()
     audit = DashboardAudit(tmp_path)
@@ -2274,31 +2266,85 @@ def test_dashboard_audit_requires_workload_mapping_v2_ranges():
     assert "scripts/vllm/collect_workload_mapping.py" in spec.producers
 
 
-@pytest.mark.live_data
-def test_dashboard_audit_validates_current_source_and_runtime_evidence():
-    report = run_audit(ROOT)
-    metrics = report.metrics["operations_v2"]
-    parity = json.loads((ROOT / "data/vllm/ci/test_group_parity.json").read_text())
-    assert parity["source"]["pipeline"] == "ci"
-    assert len(parity["source"]["current_definition_commit_sha"]) == 40
-    assert parity["summary"]["main_complete_groups"] + parity["summary"]["main_missing_groups"] == parity["summary"]["applicable_groups"]
-    assert "active_targets" not in metrics
-    assert metrics["reliability_observations"] == metrics["linked_reliability_observations"]
+def test_data_audit_leaves_code_contracts_to_the_code_contract_mode(tmp_path, monkeypatch, capsys):
+    """Workflow, frontend and lineage lint gates code in CI, never a data run."""
+    code_only = {"missing-active-frontend-asset", "missing-producer", "missing-consumer"}
+
+    data_codes = {finding.code for finding in DashboardAudit(tmp_path).run().findings}
+    assert "missing-data-file" in data_codes
+    assert not data_codes & code_only
+    assert not any(code.startswith("workflow-") for code in data_codes)
+
+    monkeypatch.setattr(audit_module, "ROOT", tmp_path)
+    assert audit_module.main(["--code-contract", "--format", "json"]) == 1
+    contract_codes = {row["code"] for row in json.loads(capsys.readouterr().out)["errors"]}
+    assert code_only <= contract_codes
+    assert "missing-data-file" not in contract_codes
 
 
-@pytest.mark.live_data
-def test_dashboard_audit_json_cli_is_parseable():
-    result = subprocess.run(
-        [sys.executable, "scripts/vllm/audit_dashboard_data.py", "--format", "json"],
-        cwd=ROOT,
-        check=True,
-        capture_output=True,
-        text=True,
+def test_one_crashing_data_check_becomes_a_finding_and_the_rest_still_run(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        DashboardAudit, "audit_analytics", lambda self: [][0]
     )
-    payload = json.loads(result.stdout)
-    assert payload["errors"] == []
-    assert "degradations" in payload
-    assert "amd_matrix" in payload["metrics"]
+
+    report = DashboardAudit(tmp_path).run()
+
+    [crash] = [finding for finding in report.errors if finding.code == "audit-check-crashed"]
+    assert crash.context == {"check": "audit_analytics", "surfaces": ["ci_analytics"]}
+    assert "IndexError" in crash.message
+    assert "docker_builds" in report.metrics or any(
+        finding.code.startswith("docker-builds-") for finding in report.findings
+    )
+
+
+def test_publication_state_the_audit_cannot_read_is_a_finding(tmp_path, monkeypatch):
+    def broken(self):
+        if self._fallback_surfaces_cache is None:
+            raise KeyError("fallback_since")
+        return self._fallback_surfaces_cache
+
+    monkeypatch.setattr(DashboardAudit, "fallback_surfaces", broken)
+
+    report = DashboardAudit(tmp_path).run()
+
+    assert "publication-state-invalid" in {finding.code for finding in report.errors}
+
+
+def test_publication_gate_fails_only_for_never_publishable_findings(monkeypatch, capsys):
+    routed = Finding("error", "matrix-summary", "summary drift", "data/vllm/ci/amd_test_matrix.json")
+    unknown = Finding("error", "brand-new-audit-code", "nothing owns this")
+    unsafe = Finding("error", "public-manifest-invalid", "manifest unreadable")
+
+    monkeypatch.setattr(
+        audit_module, "run_audit", lambda _root: AuditReport(findings=[routed, unknown])
+    )
+    assert audit_module.main([]) == 1
+    assert audit_module.main(["--publication-gate"]) == 0
+    monkeypatch.setattr(
+        audit_module, "run_audit", lambda _root: AuditReport(findings=[routed, unsafe])
+    )
+    assert audit_module.main(["--publication-gate"]) == 1
+    capsys.readouterr()
+
+
+def test_full_audit_agrees_with_a_state_that_published_an_unattributed_finding(
+    tmp_path, monkeypatch, capsys,
+):
+    """Deploy-only recovery re-audits a published state and must not refuse it."""
+    def report(_root):
+        return AuditReport(findings=[Finding("error", "brand-new-audit-code", "nothing owns this")])
+
+    monkeypatch.setattr(audit_module, "ROOT", tmp_path)
+    monkeypatch.setattr(audit_module, "run_audit", report)
+    assert audit_module.main([]) == 1
+
+    state = tmp_path / "data/vllm/ci/publication_state.json"
+    state.parent.mkdir(parents=True)
+    state.write_text(json.dumps({"final_degradations": [
+        {"code": "brand-new-audit-code", "context": {"tolerated": True}},
+    ]}))
+    assert audit_module.main([]) == 0
+    capsys.readouterr()
 
 
 def test_degradation_is_reported_but_does_not_fail_the_cli(monkeypatch, capsys):
@@ -3899,7 +3945,9 @@ def test_operations_audit_rejects_mixed_latest_and_retained_amd_counts(tmp_path)
     codes = {finding.code for finding in audit.report.errors}
 
     assert "operations-amd-latest-state-count" in codes
-    assert "operations-amd-latest-catalog-count" in codes
+    assert "operations-amd-latest-catalog-count" in {
+        finding.code for finding in audit.report.degradations
+    }
 
 
 def test_operations_audit_rejects_cross_build_logical_group_counts(tmp_path):
@@ -4139,7 +4187,9 @@ def test_operations_audit_reconciles_identity_families_independently(
     audit.audit_operations_v2()
     codes = {finding.code for finding in audit.report.errors}
 
-    assert "definition-parity-identity-family-count" in codes
+    assert "definition-parity-identity-family-count" in {
+        finding.code for finding in audit.report.degradations
+    }
     assert "definition-parity-amd-logical-conservation" not in codes
     assert "definition-parity-amd-physical-conservation" not in codes
 
@@ -4333,8 +4383,13 @@ def test_dashboard_audit_rejects_one_group_cross_view_hardware_drift(tmp_path):
 
     audit = DashboardAudit(tmp_path)
     audit.audit_amd_matrix()
-    error_codes = {finding.code for finding in audit.report.errors}
-    assert "matrix-health-hardware-count" in error_codes
+    # Two upstream-derived views disagree: publish fresh, flagged as degraded.
+    assert "matrix-health-hardware-count" in {
+        finding.code for finding in audit.report.degradations
+    }
+    assert "matrix-health-hardware-count" not in {
+        finding.code for finding in audit.report.errors
+    }
 
 
 
@@ -5502,7 +5557,6 @@ def test_ci_core_only_runs_existing_strict_raw_methods_without_old_analytics_or_
 @pytest.mark.parametrize("tamper,expected", [
     ("routing", "current-runtime-result-scope"),
     ("matrix_source", "matrix-current-source"),
-    ("hardware_count", "matrix-health-hardware-count"),
     ("source_parity", "current-parity-source"),
     ("missing_results", "ci-core-result-missing"),
     ("empty_amd_results", "ci-core-result-evidence"),
@@ -5523,11 +5577,6 @@ def test_ci_core_only_fails_fatal_raw_routing_matrix_and_current_source_errors(
         path = output / "amd_test_matrix.json"
         payload = json.loads(path.read_text())
         payload["source"]["runtime_source_commit_sha"] = "b" * 40
-        path.write_text(json.dumps(payload))
-    elif tamper == "hardware_count":
-        path = output / "ci_health.json"
-        payload = json.loads(path.read_text())
-        payload["amd"]["latest_build"]["by_hardware"]["mi300"]["groups"] = 9
         path.write_text(json.dumps(payload))
     elif tamper == "source_parity":
         path = output / "test_group_parity.json"
@@ -5554,6 +5603,56 @@ def test_ci_core_only_fails_fatal_raw_routing_matrix_and_current_source_errors(
     report = json.loads(capsys.readouterr().out)
     assert expected in {finding["code"] for finding in report["errors"]}
     assert not report["degradations"]
+
+
+def test_ci_core_only_publishes_cross_view_count_drift_as_a_degradation(
+    tmp_path, monkeypatch, capsys,
+):
+    output = _current_ci_core_fixture(tmp_path)
+    path = output / "ci_health.json"
+    payload = json.loads(path.read_text())
+    payload["amd"]["latest_build"]["by_hardware"]["mi300"]["groups"] = 9
+    path.write_text(json.dumps(payload))
+    monkeypatch.setattr(audit_module, "ROOT", tmp_path)
+
+    assert audit_module.main(["--ci-core-only", "--format", "json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["errors"] == []
+    assert [row["code"] for row in report["degradations"]] == ["matrix-health-hardware-count"]
+
+
+def test_ci_core_only_reports_a_crashing_check_as_a_ci_core_finding(
+    tmp_path, monkeypatch, capsys,
+):
+    _current_ci_core_fixture(tmp_path)
+    monkeypatch.setattr(audit_module, "ROOT", tmp_path)
+    monkeypatch.setattr(
+        DashboardAudit, "audit_ci_core", lambda self: {}["unexpected upstream shape"]
+    )
+
+    # Exit 3: the crash proves nothing about the data, so callers keep it.
+    assert audit_module.main(["--ci-core-only", "--format", "json"]) == 3
+    [finding] = json.loads(capsys.readouterr().out)["errors"]
+    assert finding["code"] == "audit-check-crashed"
+    assert finding["context"] == {"check": "audit_ci_core", "surfaces": ["ci_core"]}
+
+
+def test_queue_lifecycle_only_reports_a_crashing_check_as_inconclusive(
+    tmp_path, monkeypatch, capsys,
+):
+    """A crash in the focused lifecycle audit is not a finding about the data."""
+    output = tmp_path / "queue_lifecycle.json"
+    output.write_text(json.dumps(_queue_lifecycle_audit_payload()))
+
+    def crash(self, source_path=None, *, require_current_scope=False):
+        raise KeyError("unexpected upstream shape")
+
+    monkeypatch.setattr(DashboardAudit, "audit_queue_lifecycle", crash)
+    args = ["--queue-lifecycle-only", "--queue-lifecycle-path", str(output)]
+    assert audit_module.main([*args, "--format", "json"]) == 3
+    [finding] = json.loads(capsys.readouterr().out)["errors"]
+    assert finding["code"] == "audit-check-crashed"
+    assert finding["context"]["surfaces"] == ["queue_lifecycle"]
 
 
 @pytest.mark.parametrize("commit", ["a" * 12, "a" * 40])

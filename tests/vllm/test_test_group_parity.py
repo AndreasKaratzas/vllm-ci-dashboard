@@ -335,13 +335,14 @@ def historical_keyless_snapshot():
     return current
 
 
-def test_historical_keyless_execution_does_not_relax_current_source_inventory():
+def test_keyless_steps_are_skipped_and_counted_in_the_current_source_inventory():
     current = historical_keyless_snapshot()
-    for collect in (source.source_steps, source.amd_source_steps):
-        with pytest.raises(ValueError, match="explicit stable key"):
-            collect(current)
-    with pytest.raises(ValueError, match="explicit stable key"):
-        parity.build_payload(policy(), snapshot=current)
+    skipped = source.skipped_definitions(current)
+    assert {row["reason"] for row in skipped} == {"no explicit stable key"}
+    assert len(skipped) == 3
+    assert all(row["key"] for row in source.source_steps(current))
+    assert len(source.source_steps(current)) == len(source.source_steps(snapshot()))
+    assert source.skipped_definitions(current, require_keys=False) == []
 
     routes = source.amd_source_steps(current, include_cpu=True, require_keys=False)
     keyless = [row for row in routes if not row["key"]]
@@ -397,23 +398,35 @@ def test_keyless_cpu_label_cannot_exclude_a_same_pool_gpu_definition(gpu_key):
 
 
 @pytest.mark.parametrize("key", [None, "", " ", 12, False])
-def test_historical_execution_parser_still_rejects_present_malformed_keys(key):
+def test_historical_execution_parser_skips_one_step_with_a_malformed_key(key):
     current = historical_keyless_snapshot()
     current.files[FILE]["steps"][-1]["key"] = key
-    with pytest.raises(ValueError, match="explicit stable key"):
-        source.runtime_scope_index(current)
+    index = source.runtime_scope_index(current)
+    assert index == source.runtime_scope_index(historical_keyless_snapshot())
+    assert [row["reason"] for row in source.skipped_definitions(current, require_keys=False)] == [
+        "no explicit stable key"
+    ]
 
 
 @pytest.mark.parametrize("key", [None, "", " ", False, [], {}, 12])
-@pytest.mark.parametrize("runtime", [False, True])
-def test_present_malformed_mirror_keys_are_rejected_in_both_source_policies(key, runtime):
+def test_one_malformed_mirror_key_skips_only_that_mirror(key):
     current = snapshot()
+    expected = len(source.amd_source_steps(current, include_cpu=True)) - 1
     current.files[FILE]["steps"][0]["mirror"]["amd"].update(key=key, no_gpu=True)
-    with pytest.raises(ValueError, match="AMD mirror requires a nonempty string key"):
-        if runtime:
-            source.runtime_scope_index(current)
-        else:
-            source.amd_source_steps(current, include_cpu=True)
+    assert len(source.amd_source_steps(current, include_cpu=True)) == expected
+    assert [row["reason"] for row in source.skipped_definitions(current)] == [
+        "AMD mirror has no nonempty string key"
+    ]
+
+
+def test_one_mirror_without_an_amd_route_skips_only_that_mirror():
+    current = snapshot()
+    expected = len(source.amd_source_steps(current)) - 1
+    current.files[FILE]["steps"][0]["mirror"]["amd"]["device"] = "zen5"
+    assert len(source.amd_source_steps(current)) == expected
+    assert [row["reason"] for row in source.skipped_definitions(current)] == [
+        "AMD mirror has no AMD execution route"
+    ]
 
 
 def test_present_valid_mirror_key_is_preserved_without_a_parent_key():
@@ -433,11 +446,22 @@ def test_present_valid_mirror_key_is_preserved_without_a_parent_key():
 
 
 @pytest.mark.parametrize("document", [{"steps": "invalid"}, {"steps": [None]}, []])
-def test_historical_execution_parser_still_rejects_malformed_source_documents(document):
+def test_historical_execution_parser_skips_one_malformed_source_document(document):
     current = historical_keyless_snapshot()
     current.files[FILE] = document
-    with pytest.raises(ValueError, match="malformed"):
-        source.runtime_scope_index(current)
+    source.runtime_scope_index(current)
+    assert [row["reason"].split()[0] for row in source.skipped_definitions(current, require_keys=False)] == [
+        "malformed"
+    ]
+
+
+def test_source_parser_still_rejects_a_snapshot_with_no_usable_step():
+    current = snapshot()
+    for path in current.files:
+        if path.startswith(source.TEST_AREAS):
+            current.files[path] = {"steps": [None]}
+    with pytest.raises(ValueError, match="no usable test-area definitions"):
+        source.source_steps(current)
 
 
 def test_keyless_cpu_definition_without_a_label_cannot_invent_an_execution_join():
@@ -655,12 +679,14 @@ def test_runtime_source_batch_rejects_partial_or_contradictory_identity_before_a
 
 
 def test_source_loader_resolves_once_then_reads_only_the_pinned_archive(monkeypatch):
+    BROKEN = ".buildkite/test_areas/broken.yaml"
     archive_buffer = io.BytesIO()
     with tarfile.open(fileobj=archive_buffer, mode="w:gz") as archive:
         for path, content in {
             source.CI_CONFIG: "job_dirs: [.buildkite/test_areas]",
             FILE: "steps: []",
             ".buildkite/test-amd.yaml": "steps: [legacy]",
+            BROKEN: "steps: [unclosed",
         }.items():
             blob = content.encode()
             entry = tarfile.TarInfo(f"repo-root/{path}")
@@ -686,6 +712,8 @@ def test_source_loader_resolves_once_then_reads_only_the_pinned_archive(monkeypa
     assert calls == [f"{source.API_BASE}/commits/main", f"{source.API_BASE}/tarball/{SHA}"]
     assert current.commit_sha == SHA
     assert ".buildkite/test-amd.yaml" not in current.files
+    # One unparseable test-area file is skipped, not fatal for the snapshot.
+    assert current.files[BROKEN] is None
 
 
 def test_publish_writes_current_source_payload_and_retains_lkg_on_budget_failure(

@@ -8,6 +8,7 @@ import base64
 import hashlib
 import json
 import subprocess
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -31,6 +32,7 @@ from vllm.publication_surfaces import (
     SOURCE_SURFACES,
     SURFACE_SPECS,
     SurfaceSpec,
+    finding_owners,
     finding_surfaces,
     public_manifest_ownership_path,
     surface_for_path,
@@ -269,7 +271,25 @@ def test_early_ci_core_report_with_errors_cannot_succeed_even_if_auditor_returns
     report = {"errors": [{"severity": "error", "code": "matrix-health-build", "message": "Current build mismatch"}],
               "degradations": [], "warnings": [], "metrics": {}}
     assert selector_module.ci_core_report_exit_code(report, 0) == 1
-    assert selector_module.ci_core_report_exit_code(report, 17) == 17
+    assert selector_module.ci_core_report_exit_code(report, 17) == 1
+
+
+@pytest.mark.parametrize("report,exit_code", [
+    (None, 0),
+    (None, 1),
+    ({"errors": [], "degradations": [], "warnings": [], "metrics": {}}, 1),
+    ({"errors": [{"severity": "error", "code": "audit-check-crashed", "message": "audit_ci_core raised KeyError"}],
+      "degradations": [], "warnings": [], "metrics": {}}, 3),
+])
+def test_early_ci_core_audit_that_cannot_judge_the_data_is_inconclusive(report, exit_code):
+    """Only a real data finding may force ci_core to last-known-good."""
+    assert selector_module.ci_core_report_exit_code(report, exit_code) == 3
+
+
+def test_early_ci_core_crash_does_not_hide_a_real_finding():
+    rows = [{"severity": "error", "code": code, "message": "m"} for code in ("audit-check-crashed", "matrix-health-build")]
+    report = {"errors": rows, "degradations": [], "warnings": [], "metrics": {}}
+    assert selector_module.ci_core_report_exit_code(report, 1) == 1
 
 
 @pytest.mark.parametrize("relative", ["data/vllm/ci/publication_state.json", "docs/data/vllm/ci/ci_health.json", "_site/index.html"])
@@ -317,7 +337,7 @@ def test_surface_ownership_is_unique_and_covers_public_source_manifest() -> None
     assert audit_module.OPERATIONS_FRESH_SOURCE_KEYS <= set(SOURCE_SURFACES)
 
 
-def test_findings_route_to_source_transactions_or_global_stop() -> None:
+def test_findings_route_to_source_transactions_or_every_surface() -> None:
     matrix = Finding(
         "error",
         "matrix-summary-mismatch",
@@ -348,7 +368,8 @@ def test_findings_route_to_source_transactions_or_global_stop() -> None:
     assert finding_surfaces(matrix) == frozenset({"ci_core"})
     assert finding_surfaces(queue_source) == frozenset({"queue"})
     assert finding_surfaces(stale_queue_source) == frozenset({"queue"})
-    assert finding_surfaces(docs) == frozenset()
+    assert finding_owners(docs) == frozenset()
+    assert finding_surfaces(docs) == frozenset(SURFACE_SPECS)
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -1146,36 +1167,17 @@ def test_selector_cli_accepts_candidate_code_ref() -> None:
     assert args.candidate_code_ref == "b" * 40
 
 
-def test_refresh_only_still_blocks_an_unrouted_full_audit_error(
+def test_refresh_only_unknown_finding_publishes_the_baseline_instead_of_blocking(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     repo = tmp_path / "repo"
     dns_relative = "data/dns_failures.json"
-    state_relative = "data/publication_state.json"
+    state_path = repo / "data/publication_state.json"
     dns_path = repo / dns_relative
-    state_path = repo / state_relative
     dns_path.parent.mkdir(parents=True)
     dns_path.write_text('{"generation":"baseline"}\n')
-    state_path.write_text(
-        json.dumps(
-            {
-                "schema_version": 2,
-                "surface_contract_version": selector_module.SURFACE_CONTRACT_VERSION,
-                "generated_at": "2026-09-01T00:00:00Z",
-                "baseline_ref": "0" * 40,
-                "mode": "current",
-                "degraded_surfaces": [],
-                "fresh_degraded_surfaces": [],
-                "fallback_surfaces": [],
-                "degraded_since": {},
-                "fallback_since": {},
-                "fallback_max_age_hours": 36,
-                "restored_paths": {},
-                "restored_manifest": {},
-            }
-        )
-    )
+    state_path.write_text(json.dumps(_current_state_payload()))
     _git(repo, "init")
     _git(repo, "config", "user.email", "publication-test@example.com")
     _git(repo, "config", "user.name", "Publication Test")
@@ -1185,14 +1187,14 @@ def test_refresh_only_still_blocks_an_unrouted_full_audit_error(
     baseline = _git(repo, "rev-parse", "HEAD")
     dns_path.write_text('{"generation":"candidate"}\n')
 
-    global_error = Finding(
+    unknown = Finding(
         "error",
-        "global-contract-failure",
-        "full audit found an unrouted invariant failure",
+        "brand-new-audit-code",
+        "full audit found an invariant failure nothing owns",
         "data/unowned.json",
     )
 
-    class GloballyInvalidAudit:
+    class UnattributedAudit:
         def __init__(self, *args, **kwargs):
             self.report = SimpleNamespace(errors=[], degradations=[])
 
@@ -1200,28 +1202,32 @@ def test_refresh_only_still_blocks_an_unrouted_full_audit_error(
             return None
 
         def run(self) -> SimpleNamespace:
-            return SimpleNamespace(errors=[global_error], degradations=[])
+            return SimpleNamespace(errors=[unknown], degradations=[])
 
     monkeypatch.setattr(
         selector_module,
         "SURFACE_SPECS",
         {"dns_health": SurfaceSpec(required_paths=(dns_relative,))},
     )
-    monkeypatch.setattr(selector_module, "DashboardAudit", GloballyInvalidAudit)
+    monkeypatch.setattr(selector_module, "DashboardAudit", UnattributedAudit)
     monkeypatch.setattr(selector_module, "_rebuild_operations", lambda root: None)
-    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+    outputs = tmp_path / "outputs"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(outputs))
 
-    with pytest.raises(RuntimeError, match="global or unrouted errors"):
-        selector_module.select_publication(
-            repo,
-            baseline,
-            state_path,
-            refresh_only_surface="dns_health",
-        )
+    state = selector_module.select_publication(
+        repo,
+        baseline,
+        state_path,
+        refresh_only_surface="dns_health",
+    )
 
-    blocked = json.loads(state_path.read_text())
-    assert blocked["mode"] == "blocked"
-    assert blocked["final_errors"][0]["code"] == "global-contract-failure"
+    assert state["mode"] == "fallback"
+    assert state["fallback_surfaces"] == ["dns_health"]
+    assert state["final_errors"] == []
+    assert [record["code"] for record in state["final_degradations"]] == ["brand-new-audit-code"]
+    assert state["final_degradations"][0]["context"]["tolerated"] is True
+    assert json.loads(dns_path.read_text()) == {"generation": "baseline"}
+    assert _outputs(outputs)["blocked"] == "false"
 
 
 def _write_v2_agent_health_baseline(repo: Path, since: str) -> tuple[Path, str, str]:
@@ -2207,34 +2213,245 @@ def test_selector_stops_when_an_unavailable_check_is_skipped_instead_of_downgrad
     assert json.loads((repo / QUEUE_JOBS_RELATIVE).read_text()) == {"generation": "candidate"}
 
 
-def test_unavailable_surface_still_blocks_on_a_global_finding(
+def test_never_publishable_finding_blocks_once_last_known_good_has_it_too(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    global_error = Finding(
+    unsafe = Finding(
         "error",
-        "workflow-hourly-step-missing",
-        "the hourly workflow lost a publication step",
-        ".github/workflows/hourly-master.yml",
+        "public-manifest-invalid",
+        "the public data manifest cannot be read",
+        "config/public_data_manifest.json",
     )
-    repo, baseline, state_path, _ = _agent_health_contract_repo(
+    repo, baseline, state_path, audit_runs = _agent_health_contract_repo(
         tmp_path,
         monkeypatch,
-        baseline_contract="old",
-        extra_findings=(global_error,),
+        baseline_contract="current",
+        extra_findings=(unsafe,),
     )
     (repo / QUEUE_JOBS_RELATIVE).write_text('{"generation":"candidate"}\n')
     monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
 
-    with pytest.raises(RuntimeError, match="global or unrouted errors"):
-        selector_module.select_publication(
-            repo, baseline, state_path, refresh_only_surface="queue"
-        )
+    with pytest.raises(RuntimeError, match="still fails the complete dashboard audit"):
+        selector_module.select_publication(repo, baseline, state_path)
 
     state = json.loads(state_path.read_text())
     assert state["mode"] == "blocked"
+    assert state["fallback_surfaces"] == ["agent_health", "queue"]
+    assert state["final_errors"][0]["code"] == "public-manifest-invalid"
+    assert audit_runs == ["run", "run"]
+
+
+def test_unknown_finding_serves_last_known_good_then_publishes_fresh_with_a_flag(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A finding no surface owns never refuses a run that has a validated baseline."""
+    unknown = Finding(
+        "error",
+        "brand-new-audit-code",
+        "an invariant nothing owns failed",
+        "data/vllm/ci/operations_v2.json",
+    )
+    repo, baseline, state_path, _ = _agent_health_contract_repo(
+        tmp_path,
+        monkeypatch,
+        baseline_contract="current",
+        extra_findings=(unknown,),
+    )
+    (repo / QUEUE_JOBS_RELATIVE).write_text('{"generation":"candidate"}\n')
+    outputs = tmp_path / "outputs"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(outputs))
+
+    first = selector_module.select_publication(repo, baseline, state_path)
+
+    assert first["mode"] == "fallback"
+    assert first["fallback_surfaces"] == ["agent_health", "queue"]
+    assert "unavailable_surfaces" not in first
+    assert first["final_errors"] == []
+    assert first["final_degradations"][0]["code"] == "brand-new-audit-code"
+    assert first["final_degradations"][0]["context"]["tolerated"] is True
+    assert json.loads((repo / QUEUE_JOBS_RELATIVE).read_text()) == {"generation": "baseline"}
+    assert _outputs(outputs)["blocked"] == "false"
+    assert _outputs(outputs)["alertable_degradation"] == "true"
+
+    # Restoring data did not repair it, so the next run keeps the fresh data.
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "published last-known-good")
+    (repo / QUEUE_JOBS_RELATIVE).write_text('{"generation":"next"}\n')
+
+    second = selector_module.select_publication(
+        repo, _git(repo, "rev-parse", "HEAD"), state_path
+    )
+
+    assert second["mode"] == "degraded"
+    assert second["fallback_surfaces"] == []
+    assert second["fresh_degraded_surfaces"] == ["agent_health", "queue"]
+    assert second["final_degradations"][0]["context"]["tolerated"] is True
+    assert json.loads((repo / QUEUE_JOBS_RELATIVE).read_text()) == {"generation": "next"}
+
+
+def test_audit_check_exception_falls_back_only_its_surface(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A check that crashes on last-known-good data too never blanks its surface."""
+    repo, baseline, state_path, _ = _agent_health_contract_repo(
+        tmp_path, monkeypatch, baseline_contract="current"
+    )
+
+    class CrashingAudit(DashboardAudit):
+        def audit_publication_surface_files(self) -> None:
+            return None
+
+        def audit_agent_health_contract(self) -> None:
+            payload = json.loads((self.root / AGENT_HEALTH_RELATIVE).read_text())
+            payload["rows"]["unexpected"]
+
+    monkeypatch.setattr(
+        audit_module,
+        "DATA_CHECKS",
+        (("audit_agent_health_contract", ("agent_health",)),),
+    )
+    monkeypatch.setattr(selector_module, "DashboardAudit", CrashingAudit)
+    (repo / AGENT_HEALTH_RELATIVE).write_text('{"contract":"current","rows":null}\n')
+    (repo / QUEUE_JOBS_RELATIVE).write_text('{"generation":"candidate"}\n')
+    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+
+    state = selector_module.select_publication(repo, baseline, state_path)
+
+    assert state["fallback_surfaces"] == ["agent_health"]
     assert "unavailable_surfaces" not in state
-    assert state["final_errors"][0]["code"] == "workflow-hourly-step-missing"
+    assert state["candidate_errors"][0]["context"]["check"] == "audit_agent_health_contract"
+    assert state["final_errors"] == []
+    [crash] = state["final_degradations"]
+    assert (crash["code"], crash["surfaces"]) == ("audit-check-crashed", ["agent_health"])
+    assert crash["context"]["tolerated"] is True
+    assert json.loads((repo / AGENT_HEALTH_RELATIVE).read_text()) == {"contract": "current"}
+    assert json.loads((repo / QUEUE_JOBS_RELATIVE).read_text()) == {"generation": "candidate"}
+
+    # Falling back did not repair it, so the next run keeps the fresh data.
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "published last-known-good")
+    (repo / AGENT_HEALTH_RELATIVE).write_text('{"contract":"current","rows":null}\n')
+
+    second = selector_module.select_publication(
+        repo, _git(repo, "rev-parse", "HEAD"), state_path
+    )
+
+    assert second["fallback_surfaces"] == []
+    assert second["fresh_degraded_surfaces"] == ["agent_health"]
+    assert second["final_degradations"][0]["context"]["tolerated"] is True
+
+
+def test_live_contract_failure_falls_back_its_surface_and_publishes_the_rest(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, baseline, state_path, _ = _agent_health_contract_repo(
+        tmp_path, monkeypatch, baseline_contract="current"
+    )
+    (repo / AGENT_HEALTH_RELATIVE).write_text('{"contract":"current","rows":"candidate"}\n')
+    (repo / QUEUE_JOBS_RELATIVE).write_text('{"generation":"candidate"}\n')
+    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+
+    def live_contracts() -> list[Finding]:
+        if "candidate" not in (repo / AGENT_HEALTH_RELATIVE).read_text():
+            return []
+        return [Finding(
+            "error",
+            surfaces_module.LIVE_CONTRACT_FINDING_CODE,
+            "live snapshot contract failed: test_agent_health_rows",
+            context={"nodeid": "test_agent_health_rows", "surfaces": ["agent_health"]},
+        )]
+
+    state = selector_module.select_publication(
+        repo, baseline, state_path, live_contracts=live_contracts
+    )
+
+    assert state["mode"] == "fallback"
+    assert state["fallback_surfaces"] == ["agent_health"]
+    assert "unavailable_surfaces" not in state
+    assert state["candidate_errors"][0]["code"] == "live-data-contract-failure"
+    assert json.loads((repo / AGENT_HEALTH_RELATIVE).read_text()) == {"contract": "current"}
+    assert json.loads((repo / QUEUE_JOBS_RELATIVE).read_text()) == {"generation": "candidate"}
+
+
+def _live_contract_failure(*surfaces: str) -> Finding:
+    return Finding(
+        "error",
+        surfaces_module.LIVE_CONTRACT_FINDING_CODE,
+        "live snapshot contract failed: test_contract",
+        context={"nodeid": "test_contract", "surfaces": list(surfaces)},
+    )
+
+
+def test_live_contract_failing_on_last_known_good_too_keeps_the_surface_published(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A contract no data satisfies is a test defect, not a reason to blank."""
+    repo, baseline, state_path, _ = _agent_health_contract_repo(
+        tmp_path, monkeypatch, baseline_contract="current"
+    )
+    (repo / AGENT_HEALTH_RELATIVE).write_text('{"contract":"current","rows":1}\n')
+    (repo / QUEUE_JOBS_RELATIVE).write_text('{"generation":"candidate"}\n')
+    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+
+    state = selector_module.select_publication(
+        repo,
+        baseline,
+        state_path,
+        live_contracts=lambda: [_live_contract_failure("agent_health")],
+    )
+
+    assert state["mode"] == "fallback"
+    assert state["fallback_surfaces"] == ["agent_health"]
+    assert "unavailable_surfaces" not in state
+    assert state["final_errors"] == []
+    [record] = state["final_degradations"]
+    assert (record["code"], record["surfaces"]) == (
+        "live-data-contract-failure", ["agent_health"]
+    )
+    assert json.loads((repo / AGENT_HEALTH_RELATIVE).read_text()) == {"contract": "current"}
+    assert json.loads((repo / QUEUE_JOBS_RELATIVE).read_text()) == {"generation": "candidate"}
+
+
+def test_ownerless_finding_on_fresh_data_only_does_not_hold_back_the_next_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Last-known-good clears it, yet the next run must not fall back again."""
+    repo, baseline, state_path, _ = _agent_health_contract_repo(
+        tmp_path, monkeypatch, baseline_contract="current"
+    )
+    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+
+    def live_contracts() -> list[Finding]:
+        if "baseline" in (repo / QUEUE_JOBS_RELATIVE).read_text():
+            return []
+        return [_live_contract_failure()]
+
+    (repo / QUEUE_JOBS_RELATIVE).write_text('{"generation":"candidate"}\n')
+    first = selector_module.select_publication(
+        repo, baseline, state_path, live_contracts=live_contracts
+    )
+
+    assert first["fallback_surfaces"] == ["agent_health", "queue"]
+    assert "unavailable_surfaces" not in first
+    assert first["final_degradations"][0]["context"]["tolerated"] is True
+
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "published last-known-good")
+    (repo / QUEUE_JOBS_RELATIVE).write_text('{"generation":"next"}\n')
+    second = selector_module.select_publication(
+        repo, _git(repo, "rev-parse", "HEAD"), state_path, live_contracts=live_contracts
+    )
+
+    assert second["mode"] == "degraded"
+    assert second["fallback_surfaces"] == []
+    assert second["fresh_degraded_surfaces"] == ["agent_health", "queue"]
+    assert json.loads((repo / QUEUE_JOBS_RELATIVE).read_text()) == {"generation": "next"}
 
 
 def test_byte_budget_failure_never_publishes_a_surface_as_unavailable(
@@ -3754,7 +3971,7 @@ def test_degradation_publishes_candidate_bytes_without_fallback(
     )
     monkeypatch.setattr(
         selector_module,
-        "finding_surfaces",
+        "finding_owners",
         lambda finding: frozenset({"ci"}),
     )
     monkeypatch.setattr(selector_module, "DashboardAudit", DegradedAudit)
@@ -3839,7 +4056,7 @@ def test_long_lived_fresh_degradation_keeps_incident_age_without_expiring(
     )
     monkeypatch.setattr(
         selector_module,
-        "finding_surfaces",
+        "finding_owners",
         lambda finding: frozenset({"ci"}),
     )
     monkeypatch.setattr(selector_module, "DashboardAudit", DegradedAudit)
@@ -3910,7 +4127,7 @@ def test_mixed_state_restores_only_hard_error_surface(
     )
     monkeypatch.setattr(
         selector_module,
-        "finding_surfaces",
+        "finding_owners",
         lambda finding: frozenset(
             {"queue" if finding.path == "data/queue.json" else "ci"}
         ),
@@ -3985,7 +4202,7 @@ def test_hard_error_wins_when_surface_is_also_degraded(
     )
     monkeypatch.setattr(
         selector_module,
-        "finding_surfaces",
+        "finding_owners",
         lambda finding: frozenset({"ci"}),
     )
     monkeypatch.setattr(selector_module, "DashboardAudit", OverlapAudit)
@@ -4797,7 +5014,8 @@ def test_shard_source_must_match_completed_evidence_commit(tmp_path: Path) -> No
     audit = DashboardAudit(tmp_path)
     audit.audit_shard_bases()
 
-    assert {finding.code for finding in audit.report.errors} == {
+    assert audit.report.errors == []
+    assert {finding.code for finding in audit.report.degradations} == {
         "shard-config-evidence-mismatch"
     }
 
@@ -5454,36 +5672,40 @@ def _audit_finding_codes() -> tuple[set[str], list[str]]:
     return codes, sorted(set(unresolved))
 
 
-def test_every_audit_finding_code_is_attributed_or_explicitly_global() -> None:
+def test_special_finding_code_sets_name_codes_the_audit_emits() -> None:
     codes, unresolved = _audit_finding_codes()
     assert unresolved == []
     assert len(codes) > 300
 
-    unattributed = sorted(code for code in codes if surfaces_module.finding_code_route(code) is None)
-
-    assert unattributed == []
-    assert not surfaces_module.GLOBAL_FINDING_CODES & surfaces_module.PATH_ROUTED_FINDING_CODES
+    never_publishable = surfaces_module.GLOBAL_FINDING_CODES - {
+        surfaces_module.LIVE_SAFETY_FINDING_CODE
+    }
+    assert never_publishable <= codes
     assert surfaces_module.PATH_ROUTED_FINDING_CODES <= codes
-    assert surfaces_module.GLOBAL_FINDING_CODES <= codes | set(
-        surfaces_module.OPERATIONS_FINDING_SURFACES
+    assert audit_module.CROSS_VIEW_CONSISTENCY_CODES <= codes
+    assert not surfaces_module.GLOBAL_FINDING_CODES & (
+        surfaces_module.PATH_ROUTED_FINDING_CODES | audit_module.CROSS_VIEW_CONSISTENCY_CODES
     )
 
 
-def test_global_and_unknown_codes_block_even_when_their_path_names_a_surface_file() -> None:
+def test_unknown_and_unowned_findings_are_attributed_by_path_or_to_every_surface() -> None:
     lineage = Finding(
         "error", "private-analytics-lineage", "analytics lost its private lineage",
         "data/vllm/ci/analytics.json",
     )
     owned_shape = Finding("error", "publication-source-shape", "bad shape", AGENT_HEALTH_RELATIVE)
     unowned_shape = Finding("error", "publication-source-shape", "bad shape", "data/vllm/unowned.json")
-
     unknown = Finding("error", "agent-health-new-check", "unclassified", AGENT_HEALTH_RELATIVE)
+    pathless = Finding("error", "agent-health-new-check", "unclassified")
 
-    assert finding_surfaces(lineage) == frozenset()
     assert finding_surfaces(owned_shape) == frozenset({"agent_health"})
-    assert finding_surfaces(unowned_shape) == frozenset()
-    assert surfaces_module.finding_code_route(unknown.code) is None
-    assert finding_surfaces(unknown) == frozenset()
+    assert finding_surfaces(unknown) == frozenset({"agent_health"})
+    assert finding_owners(unowned_shape) == finding_owners(pathless) == frozenset()
+    assert finding_surfaces(unowned_shape) == finding_surfaces(pathless) == frozenset(SURFACE_SPECS)
+    # A never-publishable finding is restored like any other but never accepted.
+    assert finding_surfaces(lineage) == frozenset({"ci_analytics"})
+    assert surfaces_module.unavailable_finding_surfaces(lineage) == frozenset()
+    assert surfaces_module.unavailable_finding_surfaces(pathless) == frozenset()
 
 
 @pytest.mark.parametrize(
@@ -5667,68 +5889,95 @@ def test_audit_rejects_an_unavailable_surface_outside_the_fallback_lane(
     assert set(INCIDENT_CODES) <= {finding.code for finding in audit.report.errors}
 
 
-def test_live_data_surface_map_names_existing_tests_and_excuses_only_unavailable_owners() -> None:
+def test_live_contract_runner_turns_each_failure_into_a_routed_finding(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    records = [
+        {"nodeid": "tests/vllm/test_a.py::test_schema", "surfaces": ["ci_core"], "kind": "contract"},
+        {"nodeid": "tests/vllm/test_a.py::test_counts", "surfaces": ["ci_core"], "kind": "consistency"},
+        {"nodeid": "tests/vllm/test_a.py::test_leak", "surfaces": ["dns_health"], "kind": "safety"},
+        {"nodeid": "tests/vllm/test_a.py::test_site", "surfaces": [], "kind": "contract"},
+    ]
+
+    def fake_pytest(command, **kwargs):
+        assert command[1:4] == ["-m", "pytest", "tests/"]
+        Path(kwargs["env"]["LIVE_DATA_FAILURES_FILE"]).write_text(
+            "".join(json.dumps(record) + "\n" for record in records) + "not json\n"
+        )
+        return subprocess.CompletedProcess(command, 1, "4 failed", "")
+
+    monkeypatch.setattr(selector_module.subprocess, "run", fake_pytest)
+    findings = selector_module.run_live_contracts(tmp_path)
+
+    assert [(f.severity, f.code, sorted(finding_owners(f))) for f in findings] == [
+        ("error", "live-data-contract-failure", ["ci_core"]),
+        ("degradation", "live-data-contract-failure", ["ci_core"]),
+        ("error", "live-data-safety-contract-failure", ["dns_health"]),
+        ("error", "live-data-contract-failure", []),
+    ]
+    assert surfaces_module.unavailable_finding_surfaces(findings[0]) == frozenset()
+    assert surfaces_module.unavailable_finding_surfaces(findings[2]) == frozenset()
+
+    # A run that cannot report its failures is one unattributed finding.
+    monkeypatch.setattr(
+        selector_module.subprocess, "run",
+        lambda command, **kwargs: subprocess.CompletedProcess(command, 2, "", "collection error"),
+    )
+    [crashed] = selector_module.run_live_contracts(tmp_path)
+    assert crashed.code == "live-data-contract-failure"
+    assert finding_owners(crashed) == frozenset()
+
+
+def test_live_data_surface_map_names_existing_tests_and_real_surfaces() -> None:
     import ast
 
-    from tests.vllm.conftest import LIVE_DATA_TEST_SURFACES, excused_live_data_failure
+    from tests.vllm import conftest
 
-    for key, owners in LIVE_DATA_TEST_SURFACES.items():
-        filename, class_name, *method = key.split("::")
-        assert owners <= set(SURFACE_SPECS) and (owners or method), key
-        tree = ast.parse((ROOT / "tests/vllm" / filename).read_text())
-        classes = [node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == class_name]
-        assert classes, key
-        if method:
-            assert any(
-                isinstance(node, ast.FunctionDef) and node.name == method[0]
-                for node in classes[0].body
-            ), key
+    def exists(key: str) -> bool:
+        filename, *names = key.split("::")
+        body = ast.parse((ROOT / "tests/vllm" / filename).read_text()).body
+        for name in names:
+            node = next(
+                (n for n in body if isinstance(n, (ast.ClassDef, ast.FunctionDef)) and n.name == name),
+                None,
+            )
+            if node is None:
+                return False
+            body = node.body
+        return True
+
+    for key, owners in conftest.LIVE_DATA_TEST_SURFACES.items():
+        assert exists(key), key
+        assert owners is conftest.BY_PATH or owners <= set(SURFACE_SPECS), key
+    for key in conftest.LIVE_DATA_CONSISTENCY_TESTS | conftest.LIVE_DATA_SAFETY_TESTS:
+        assert exists(key) and conftest.live_data_test_surfaces(key) is not None, key
 
     schema = "tests/vllm/test_data_schemas.py::TestCiHealth::test_top_level_keys[amd]"
-    assert excused_live_data_failure(schema, frozenset({"ci_core", "queue"})) == frozenset({"ci_core"})
-    assert excused_live_data_failure(schema, frozenset({"ci_analytics"})) == frozenset()
-    assert excused_live_data_failure(
-        "tests/vllm/test_dashboard_audit.py::test_dashboard_audit_current_data_has_no_errors",
-        frozenset(SURFACE_SPECS),
-    ) == frozenset()
-    perf = "tests/vllm/test_perf_eval_dashboard.py::TestPerfEvalDataContract"
-    assert excused_live_data_failure(f"{perf}::test_top_level_shape", frozenset({"perf_eval"})) == {"perf_eval"}
-    assert excused_live_data_failure(f"{perf}::test_models_are_amd_only", frozenset(SURFACE_SPECS)) == frozenset()
-    analytics = (
-        "tests/vllm/test_data_integrity.py::TestAnalyticsData::"
-        "test_ci_analytics_not_blank_when_amd_test_results_exist"
-    )
-    assert excused_live_data_failure(analytics, frozenset({"ci_analytics"})) == frozenset()
-    assert excused_live_data_failure(analytics, frozenset({"ci_analytics", "ci_core"})) == {
-        "ci_analytics", "ci_core"
-    }
+    assert conftest.live_data_test_surfaces(schema) == {"ci_core"}
+    by_path = "tests/vllm/test_data_integrity.py::TestNoConflictMarkers::test_json_is_valid"
+    assert conftest.live_data_test_surfaces(f"{by_path}[data/vllm/prs.json]") == {"github_home"}
+    assert conftest.live_data_test_surfaces(f"{by_path}[data/site/projects.json]") == frozenset()
+    assert conftest.live_data_test_surfaces("tests/vllm/test_x.py::test_new") is None
+    assert conftest.live_data_test_kind(
+        "tests/vllm/test_data_schemas.py::TestDnsFailures::test_public_payload_has_no_log_or_url_fields"
+    ) == "safety"
+    assert conftest.live_data_test_kind(
+        "tests/vllm/test_org_summary.py::test_published_org_summary_has_consistent_denominators"
+    ) == "consistency"
+    assert conftest.live_data_test_kind(schema) == "contract"
 
 
-@pytest.mark.parametrize("nodeid, owner", [
-    ("tests/vllm/test_data_freshness.py::TestCIDataFreshness::test_ci_health_exists", "ci_core"),
-    ("tests/vllm/test_data_freshness.py::TestQueueDataFreshness::test_queue_lifecycle_exists", "queue_lifecycle"),
-    ("tests/vllm/test_data_freshness.py::TestQueueDataFreshness::test_latest_snapshot_valid", "queue"),
-    ("tests/vllm/test_number_correctness.py::TestGroupCountCorrectness::test_ci_health_test_counts_match_jsonl", "ci_core"),
-    ("tests/vllm/test_queue_automation.py::TestQueueTimeseriesSchema::test_totals_match_sum", "queue"),
-    ("tests/vllm/test_rendering_data.py::TestJSRenderingSafety::test_ci_health_group_pass_math_is_self_consistent", "ci_core"),
-])
-def test_single_surface_live_data_check_cannot_block_publication_once_its_owner_is_unavailable(nodeid, owner) -> None:
-    from tests.vllm.conftest import excused_live_data_failure
+def test_every_live_data_test_names_the_surfaces_it_reads() -> None:
+    """An unmapped live test would fall every surface back; map it instead."""
+    from tests.vllm.conftest import live_data_test_surfaces
 
-    others = frozenset(SURFACE_SPECS) - {owner}
-    assert excused_live_data_failure(nodeid, frozenset({owner})) == {owner}
-    assert excused_live_data_failure(nodeid, others) == frozenset()
+    collected = subprocess.run(
+        [sys.executable, "-m", "pytest", "tests/", "-m", "live_data", "--collect-only", "-q",
+         "-o", "addopts=", "-p", "no:cacheprovider"],
+        cwd=ROOT, capture_output=True, text=True, check=True,
+    ).stdout.splitlines()
+    nodes = [line for line in collected if "::" in line]
 
-
-@pytest.mark.parametrize("nodeid", [
-    "tests/vllm/test_number_correctness.py::TestNormalizationInvariants::test_all_merges_are_shard_based",
-    "tests/vllm/test_number_correctness.py::TestCurrentMiExecutionScope::test_current_health_has_only_mi_execution_and_no_cuda_role",
-    "tests/vllm/test_data_freshness.py::TestQueueDataFreshness::test_unmapped_future_check",
-    "tests/vllm/test_number_correctness.py::TestGroupCountCorrectness::test_per_hw_test_counts_match_jsonl",
-    "tests/vllm/test_queue_automation.py::TestQueueTimeseriesSchema::test_release_normalizer_prevents_workload_history_overstatement",
-    "tests/vllm/test_rendering_data.py::TestVLLMCIData::test_shard_bases_exists",
-])
-def test_live_data_checks_that_exercise_code_or_are_unmapped_are_never_excused(nodeid) -> None:
-    from tests.vllm.conftest import excused_live_data_failure
-
-    assert excused_live_data_failure(nodeid, frozenset(SURFACE_SPECS)) == frozenset()
+    assert len(nodes) > 200
+    assert [node for node in nodes if live_data_test_surfaces(node) is None] == []

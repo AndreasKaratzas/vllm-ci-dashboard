@@ -67,7 +67,6 @@ SAFE_GENERATION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}")
 SAFE_REF_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}")
 ALLOWED_TRANSIENT_UNTRACKED = frozenset(
     {
-        "live-data-test-output.txt",
         "live-publication-audit-output.txt",
         "live-publication-audit.json",
         "live-publication-audit.stderr",

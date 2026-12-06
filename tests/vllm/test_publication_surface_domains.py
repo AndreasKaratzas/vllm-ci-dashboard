@@ -23,7 +23,7 @@ from vllm.publication_surfaces import (
     SOURCE_SURFACES,
     SURFACE_SPECS,
     fallback_dependency_closure,
-    finding_surfaces,
+    finding_owners,
     public_manifest_ownership_path,
     surface_for_path,
 )
@@ -34,7 +34,7 @@ CI_DOMAINS = frozenset({"ci_core", "ci_analytics"})
 HISTORICAL_CI_DOMAINS = LEGACY_SURFACE_ALIASES["ci"]
 
 
-def test_every_operations_audit_code_has_explicit_source_lineage() -> None:
+def test_operations_source_lineage_names_only_emitted_codes_and_real_surfaces() -> None:
     tree = ast.parse(
         (ROOT / "scripts/vllm/audit_dashboard_data.py").read_text()
     )
@@ -46,10 +46,10 @@ def test_every_operations_audit_code_has_explicit_source_lineage() -> None:
         and node.value.startswith("operations-")
     }
 
-    assert audit_codes == (
-        set(OPERATIONS_FINDING_SURFACES)
-        | set(CONTEXTUAL_OPERATIONS_FINDING_CODES)
-    )
+    assert (
+        set(OPERATIONS_FINDING_SURFACES) | set(CONTEXTUAL_OPERATIONS_FINDING_CODES)
+    ) <= audit_codes
+    assert all(OPERATIONS_FINDING_SURFACES.values())
     assert {
         surface
         for surfaces in OPERATIONS_FINDING_SURFACES.values()
@@ -245,7 +245,7 @@ def test_path_specific_findings_route_to_the_owning_domain(
     expected: set[str],
 ) -> None:
     finding = _finding("invalid-json", path=path, source="analytics")
-    assert finding_surfaces(finding) == frozenset(expected)
+    assert finding_owners(finding) == frozenset(expected)
 
 
 @pytest.mark.parametrize(
@@ -318,7 +318,7 @@ def test_generic_findings_route_to_their_consuming_domains(
     source: str | None,
     expected: set[str],
 ) -> None:
-    assert finding_surfaces(_finding(code, source=source)) == frozenset(expected)
+    assert finding_owners(_finding(code, source=source)) == frozenset(expected)
 
 
 @pytest.mark.parametrize(
@@ -371,11 +371,11 @@ def test_operations_manifest_budget_findings_reach_their_source_routes(
         code,
         path="data/vllm/ci/operations_v2_manifest.json",
     )
-    assert finding_surfaces(finding) == frozenset(expected)
+    assert finding_owners(finding) == frozenset(expected)
 
 
 def test_non_data_path_remains_a_global_failure() -> None:
-    assert finding_surfaces(
+    assert finding_owners(
         _finding(
             "operations-gating-inconsistent",
             path="docs/assets/js/ops-v2.js",

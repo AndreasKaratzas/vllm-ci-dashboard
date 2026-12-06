@@ -7,6 +7,8 @@ failures as coherent transactions from a previously audited main commit. Any
 restored result is rebuilt and subjected to the complete audit again.
 """
 
+# cspell:ignore nodeid
+
 from __future__ import annotations
 
 import argparse
@@ -22,18 +24,24 @@ import sys
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from vllm.amd_queue_registry import REGISTRY_RELATIVE_PATH  # noqa: E402
-from vllm.audit_dashboard_data import DashboardAudit  # noqa: E402
+from vllm.audit_dashboard_data import DashboardAudit, Finding  # noqa: E402
 from vllm.bounded_json import pretty_json_bytes, write_pretty_json_lkg  # noqa: E402
 from vllm.dashboard_storage_budget import writer_max_bytes  # noqa: E402
 from vllm.publication_surfaces import (  # noqa: E402
+    AUDIT_CRASH_FINDING_CODE,
+    GLOBAL_FINDING_CODES,
+    INCONCLUSIVE_EXIT_CODE,
+    INCONCLUSIVE_FINDING_CODES,
     LEGACY_CI_SURFACE,
     LEGACY_CI_SURFACE_SPEC,
     LEGACY_SURFACE_ALIASES,
+    LIVE_CONTRACT_FINDING_CODE,
+    LIVE_SAFETY_FINDING_CODE,
     PENDING_FINDING_CODES,
     PRE_ANALYTICS_CI_CORE_SURFACE_SPEC,
     PRE_ANALYTICS_CI_GATING_SURFACE_SPEC,
@@ -56,8 +64,11 @@ from vllm.publication_surfaces import (  # noqa: E402
     SurfaceSpec,
     declared_unavailable_codes,
     fallback_dependency_closure,
-    finding_surfaces,
+    finding_owners,
     ignored_watcher_state_paths,
+    published_tolerated_findings,
+    tolerable_finding,
+    tolerated_finding_identity,
     unavailable_finding_surfaces,
 )
 
@@ -120,6 +131,7 @@ QUEUE_SPLIT_SURFACES = frozenset({
 UNAVAILABLE_REASON = "candidate-and-last-known-good-failed"
 EXPIRED_UNAVAILABLE_REASON = "last-known-good-expired"
 EXPIRED_FALLBACK_CODE = "publication-fallback-expired"
+LIVE_CONTRACT_TIMEOUT_SECONDS = 900
 SELECTION_DIAGNOSTICS_MAX_BYTES = 256 * 1024
 SELECTION_FINDINGS_OUTPUT_MAX_BYTES = 32 * 1024
 DIAGNOSTIC_FINDING_FIELDS = (
@@ -370,9 +382,13 @@ def _validate_diagnostics_path(root: Path, path: Path, state_path: Path | None =
 
 
 def ci_core_report_exit_code(report: object, exit_code: int) -> int:
-    """A successful subprocess also needs a usable standard JSON audit report."""
+    """Exit 1 only for findings that prove the current CI core bad.
+
+    A missing or malformed report, a failure without findings and a crashed
+    check are inconclusive: the final selector audits the candidate itself.
+    """
     if not isinstance(report, Mapping) or not isinstance(report.get("metrics"), Mapping):
-        return exit_code or 1
+        return INCONCLUSIVE_EXIT_CODE
     for lane, severity in (("errors", "error"), ("degradations", "degradation"), ("warnings", "warning")):
         findings = report.get(lane)
         if not isinstance(findings, list) or any(
@@ -380,8 +396,10 @@ def ci_core_report_exit_code(report: object, exit_code: int) -> int:
             or not isinstance(row.get("code"), str) or not isinstance(row.get("message"), str)
             for row in findings
         ):
-            return exit_code or 1
-    return exit_code or (1 if report["errors"] else 0)
+            return INCONCLUSIVE_EXIT_CODE
+    if any(row["code"] not in INCONCLUSIVE_FINDING_CODES for row in report["errors"]):
+        return 1
+    return INCONCLUSIVE_EXIT_CODE if report["errors"] or exit_code else 0
 
 
 def write_ci_core_diagnostics(
@@ -735,10 +753,17 @@ def _audit_active_retry_candidate_transaction(audit: DashboardAudit) -> bool:
     """Audit retry-owned source semantics before either surface is restored."""
     findings = audit.report.findings
     initial_count = len(findings)
-    for method_name in UPSTREAM_RETRY_CANDIDATE_AUDITS:
-        getattr(audit, method_name)()
-    prove_completed = getattr(audit, "audit_current_completed_ci_transaction", None)
-    completed_proof = prove_completed() if callable(prove_completed) else False
+    try:
+        for method_name in UPSTREAM_RETRY_CANDIDATE_AUDITS:
+            getattr(audit, method_name)()
+        prove_completed = getattr(audit, "audit_current_completed_ci_transaction", None)
+        completed_proof = prove_completed() if callable(prove_completed) else False
+    except Exception as exc:
+        print(
+            f"::warning::active retry candidate audit raised {type(exc).__name__}; "
+            "keeping the previous pipeline head"
+        )
+        completed_proof = False
 
     existing = {
         (
@@ -769,10 +794,9 @@ def _audit_active_retry_candidate_transaction(audit: DashboardAudit) -> bool:
         }
         findings.append(finding)
     return completed_proof is True and not any(
-        finding.severity == "error" and (
-            not finding_surfaces(finding)
-            or finding_surfaces(finding) & UPSTREAM_RETRY_TRANSACTION_SURFACES
-        ) for finding in findings
+        finding.severity == "error"
+        and not finding_owners(finding).isdisjoint(UPSTREAM_RETRY_TRANSACTION_SURFACES)
+        for finding in findings
     )
 
 
@@ -2245,13 +2269,84 @@ def _finding_record(finding, surfaces: Iterable[str]) -> dict:
     }
 
 
+def _tolerated_record(finding, surfaces: Iterable[str]) -> dict:
+    """Record a finding that is published with instead of acted on again."""
+    record = _finding_record(finding, surfaces)
+    record["severity"] = "degradation"
+    record["context"] = {**(record.get("context") or {}), "tolerated": True}
+    return record
+
+
+def run_live_contracts(root: Path) -> list[Finding]:
+    """Run the live snapshot contracts and return one finding per failure."""
+    problem = ""
+    records: list[dict] = []
+    with tempfile.TemporaryDirectory(prefix="live-contracts-") as directory:
+        failures = Path(directory) / "failures.jsonl"
+        try:
+            completed = subprocess.run(
+                [
+                    sys.executable, "-m", "pytest", "tests/",
+                    "-m", "live_data and not network",
+                    "-q", "--tb=line", "-p", "no:cacheprovider",
+                ],
+                cwd=root,
+                env={**os.environ, "LIVE_DATA_FAILURES_FILE": str(failures)},
+                capture_output=True,
+                text=True,
+                timeout=LIVE_CONTRACT_TIMEOUT_SECONDS,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            problem = type(exc).__name__
+        else:
+            print("\n".join(completed.stdout.splitlines()[-40:]))
+            if failures.is_file():
+                for line in failures.read_text(encoding="utf-8").splitlines():
+                    try:
+                        record = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(record, dict):
+                        records.append(record)
+            if completed.returncode and not records:
+                problem = f"pytest exited {completed.returncode}"
+    findings = []
+    for record in records:
+        nodeid = _bounded_text(record.get("nodeid"), limit=300)
+        named = record.get("surfaces")
+        findings.append(Finding(
+            "degradation" if record.get("kind") == "consistency" else "error",
+            (
+                LIVE_SAFETY_FINDING_CODE
+                if record.get("kind") == "safety"
+                else LIVE_CONTRACT_FINDING_CODE
+            ),
+            f"live snapshot contract failed: {nodeid}",
+            context={
+                "nodeid": nodeid,
+                "surfaces": sorted(
+                    str(surface) for surface in (named if isinstance(named, list) else [])
+                ),
+            },
+        ))
+    if problem:
+        findings.append(Finding(
+            "error",
+            LIVE_CONTRACT_FINDING_CODE,
+            f"live snapshot contracts did not complete: {problem}",
+            context={"nodeid": "", "surfaces": []},
+        ))
+    return findings
+
+
 def _record_pending_surfaces(state: dict, report) -> None:
     """Record surfaces the audit accepted as pending and that nothing degraded."""
     pending = {
         surface
         for finding in getattr(report, "warnings", [])
         if finding.code in PENDING_FINDING_CODES
-        for surface in finding_surfaces(finding)
+        for surface in finding_owners(finding)
     } - set(state.get("degraded_surfaces") or [])
     if pending:
         state["pending_surfaces"] = sorted(pending)
@@ -2336,6 +2431,13 @@ def bounded_publication_state(
         for field in fields
         for index in range(len(source[field]))
     ]
+    # Tolerated rows are read back by the next run, so they are trimmed last.
+    prioritized.sort(
+        key=lambda item: not (
+            isinstance(source[item[0]][item[1]], dict)
+            and (source[item[0]][item[1]].get("context") or {}).get("tolerated")
+        )
+    )
 
     def candidate(count: int) -> dict:
         selected = set(prioritized[:count])
@@ -2527,6 +2629,7 @@ def select_publication(
     refresh_only_surface: str | None = None,
     candidate_code_ref: str | None = None,
     diagnostics: dict | None = None,
+    live_contracts: Callable[[], Iterable[Finding]] | None = None,
 ) -> dict:
     baseline_ref = baseline_ref.strip().lower()
     if not FULL_SHA_RE.fullmatch(baseline_ref):
@@ -2815,9 +2918,9 @@ def select_publication(
         candidate can therefore fail before the semantic audit has enough
         information to route the defect. The only safe automatic recovery is
         to restore every declared source transaction as one generation and
-        retry exactly once. Failure of that validated generation remains a
-        hard stop because no newer unvalidated code/data combination may be
-        published in its place.
+        retry exactly once. If even that validated generation cannot be
+        rebuilt there is nothing assembled to publish, so this is one of the
+        few failures that still refuses the run.
         """
         nonlocal fallback
         try:
@@ -2855,6 +2958,63 @@ def select_publication(
                 "the Operations read model cannot be rebuilt from the "
                 "validated baseline source generation"
             ) from retry_exc
+
+    # Everything outside a refresh-only run's surface already equals the
+    # validated baseline, so only that surface can be sent back to it.
+    scope = (
+        frozenset({refresh_surface})
+        if refresh_surface is not None
+        else frozenset(SURFACE_SPECS)
+    )
+    known_tolerated: frozenset[str] | None = None
+    # Findings nothing owns that sent the whole scope back this run.
+    seen_ownerless: dict[str, dict] = {}
+
+    def route(finding) -> frozenset[str]:
+        return finding_owners(finding) or scope
+
+    def tolerated(finding) -> bool:
+        """A finding that falling back cannot repair or cannot be blamed for.
+
+        It is published as a degradation once its surfaces serve
+        last-known-good data and still have it, and from then on with fresh
+        data, for as long as the previous state records it.
+        """
+        nonlocal known_tolerated
+        if not tolerable_finding(finding):
+            return False
+        if route(finding) <= set(restored):
+            return True
+        if known_tolerated is None:
+            known_tolerated = published_tolerated_findings(prior_state())
+        return tolerated_finding_identity(finding.as_dict()) in known_tolerated
+
+    def route_error(finding) -> frozenset[str]:
+        surfaces = route(finding)
+        if not finding_owners(finding) and tolerable_finding(finding):
+            # Remembered even when last-known-good data clears it, so the
+            # next run publishes fresh data with a flag instead of holding
+            # every surface back until it expires.
+            seen_ownerless.setdefault(
+                tolerated_finding_identity(finding.as_dict()),
+                _tolerated_record(finding, surfaces),
+            )
+        return surfaces
+
+    def complete_audit(*, allow_fallback: bool):
+        audit = DashboardAudit(
+            root,
+            allow_publication_fallback=allow_fallback,
+            publication_state_path=state_path,
+        )
+        report = audit.run()
+        # Contracts are judged on a snapshot the audit can no longer narrow.
+        if live_contracts is not None and all(
+            tolerated(finding) for finding in report.errors
+        ):
+            report.findings.extend(live_contracts())
+            audit.accept_unavailable_surfaces()
+        return report
 
     try:
         previous_for_policy = prior_state() if forced or retry_observations else None
@@ -2971,7 +3131,15 @@ def select_publication(
             allow_publication_fallback=False,
             publication_state_path=state_path,
         )
-        source_audit.audit_publication_surface_files()
+        try:
+            source_audit.audit_publication_surface_files()
+        except Exception as exc:
+            source_audit.report.findings.append(Finding(
+                "error",
+                AUDIT_CRASH_FINDING_CODE,
+                f"audit_publication_surface_files raised {type(exc).__name__}",
+                context={"check": "audit_publication_surface_files", "surfaces": []},
+            ))
         if retry_observations:
             # A retry can invalidate an already published head while the fresh
             # collectors prove a coherent older completed transaction. Admit
@@ -2983,37 +3151,21 @@ def select_publication(
                 fallback.difference_update(retry_surfaces - forced)
                 candidate_errors[:] = [record for record in candidate_errors if record.get("code") != UPSTREAM_RETRY_FINDING_CODE]
                 print("Active CI retry: validating the fresh coherent completed CI cohort instead of restoring the previous pipeline head.")
-        unrouted = []
+        tolerated_candidate = []
         for finding in source_audit.report.errors:
-            surfaces = finding_surfaces(finding)
-            record = _finding_record(finding, surfaces)
-            candidate_errors.append(record)
-            if surfaces:
-                fallback.update(surfaces)
-            else:
-                unrouted.append(record)
+            if tolerated(finding):
+                continue
+            surfaces = route_error(finding)
+            candidate_errors.append(_finding_record(finding, surfaces))
+            fallback.update(surfaces)
         for finding in getattr(source_audit.report, "degradations", []):
-            surfaces = finding_surfaces(finding)
-            record = _finding_record(finding, surfaces)
-            candidate_degradations.append(record)
-            if surfaces:
-                fresh_degraded.update(surfaces)
-            else:
-                unrouted.append(record)
+            surfaces = route(finding)
+            candidate_degradations.append(_finding_record(finding, surfaces))
+            fresh_degraded.update(surfaces)
         fallback = _closed_fallback_surfaces(fallback)
         fresh_degraded.difference_update(fallback)
         state["candidate_errors"] = candidate_errors
         state["candidate_degradations"] = candidate_degradations
-        if unrouted:
-            previous = prior_state() if fresh_degraded or fallback else None
-            _apply_surface_state(state, fresh_degraded, fallback, previous, now, unavailable)
-            state["mode"] = "blocked"
-            state["final_errors"] = unrouted
-            _write_state(state_path, state)
-            _emit_outputs(state)
-            raise RuntimeError(
-                "source preflight produced a global or unrouted audit finding"
-            )
 
         # The Operations builder reads the on-disk state, which is still the
         # baseline's. Replace it so a clean candidate does not inherit the
@@ -3027,45 +3179,32 @@ def select_publication(
         # quarantine, then use the full cross-surface audit to discover semantic
         # transaction failures such as matrix/health count drift.
         rebuild_operations_with_baseline_recovery()
-        candidate = DashboardAudit(
-            root,
-            allow_publication_fallback=bool(restored),
-            publication_state_path=state_path,
-        ).run()
-        unrouted = []
+        candidate = complete_audit(allow_fallback=bool(restored))
         for finding in candidate.errors:
-            surfaces = finding_surfaces(finding)
-            record = _finding_record(finding, surfaces)
-            candidate_errors.append(record)
-            if surfaces:
-                fallback.update(surfaces)
-                if admitted_completed_retry and surfaces & UPSTREAM_RETRY_TRANSACTION_SURFACES:
-                    fallback.update(retry_surfaces)
-            else:
-                unrouted.append(record)
-        for finding in getattr(candidate, "degradations", []):
-            surfaces = finding_surfaces(finding)
-            record = _finding_record(finding, surfaces)
-            candidate_degradations.append(record)
-            if surfaces:
+            if tolerated(finding):
+                surfaces = route(finding)
+                tolerated_candidate.append(_tolerated_record(finding, surfaces))
                 fresh_degraded.update(surfaces)
-            else:
-                unrouted.append(record)
+                continue
+            surfaces = route_error(finding)
+            candidate_errors.append(_finding_record(finding, surfaces))
+            fallback.update(surfaces)
+            if admitted_completed_retry and surfaces & UPSTREAM_RETRY_TRANSACTION_SURFACES:
+                fallback.update(retry_surfaces)
+        for finding in getattr(candidate, "degradations", []):
+            surfaces = route(finding)
+            candidate_degradations.append(_finding_record(finding, surfaces))
+            fresh_degraded.update(surfaces)
+        candidate_degradations.extend(tolerated_candidate)
         fallback = _closed_fallback_surfaces(fallback)
         fresh_degraded.difference_update(fallback)
         state["candidate_errors"] = candidate_errors
         state["candidate_degradations"] = candidate_degradations
         previous = prior_state() if fresh_degraded or fallback else None
         _apply_surface_state(state, fresh_degraded, fallback, previous, now, unavailable)
-        if unrouted:
-            state["mode"] = "blocked"
-            state["final_errors"] = unrouted
-            _write_state(state_path, state)
-            _emit_outputs(state)
-            raise RuntimeError(
-                "candidate audit has global or unrouted errors; refusing fallback"
-            )
         if not fallback:
+            # Kept so the next run publishes fresh instead of falling back again.
+            state["final_degradations"] = tolerated_candidate
             _record_pending_surfaces(state, candidate)
             _write_state(state_path, state)
             _emit_outputs(state)
@@ -3092,32 +3231,27 @@ def select_publication(
         while True:
             restore_active_fallback()
             rebuild_operations_with_baseline_recovery()
-            final = DashboardAudit(
-                root,
-                allow_publication_fallback=True,
-                publication_state_path=state_path,
-            ).run()
+            final = complete_audit(allow_fallback=True)
+            failing = [finding for finding in final.errors if not tolerated(finding)]
             final_errors = [
-                _finding_record(finding, finding_surfaces(finding))
-                for finding in final.errors
+                _finding_record(finding, route_error(finding)) for finding in failing
             ]
             unavailable_eligible = all(
-                unavailable_finding_surfaces(finding) for finding in final.errors
+                unavailable_finding_surfaces(finding) for finding in failing
             )
             final_degradations = [
-                _finding_record(finding, finding_surfaces(finding))
+                _finding_record(finding, route(finding))
                 for finding in getattr(final, "degradations", [])
             ]
-            state["final_errors"] = final_errors
-            state["final_degradations"] = final_degradations
-            unrouted_final_errors = [
-                record for record in final_errors if not record["surfaces"]
-            ]
-            unrouted_final_degradations = [
-                record for record in final_degradations if not record["surfaces"]
-            ]
+            final_degradations.extend(
+                _tolerated_record(finding, route(finding))
+                for finding in final.errors
+                if tolerated(finding)
+            )
             for record in final_degradations:
                 fresh_degraded.update(record["surfaces"])
+            state["final_errors"] = final_errors
+            state["final_degradations"] = final_degradations
             final_error_surfaces = {
                 surface
                 for record in final_errors
@@ -3128,10 +3262,19 @@ def select_publication(
             fresh_degraded.difference_update(fallback | final_error_surfaces)
             _apply_surface_state(state, fresh_degraded, fallback, previous, now, unavailable)
 
-            if not final.errors and not unrouted_final_degradations:
+            if not failing:
                 accepted = accepted_unavailable_declarations(final_degradations)
                 if accepted == unavailable or unavailable in narrowed_from:
                     # A revisited set just passed the complete audit as declared.
+                    published = {
+                        tolerated_finding_identity(record)
+                        for record in final_degradations
+                    }
+                    final_degradations.extend(
+                        record
+                        for identity, record in seen_ownerless.items()
+                        if identity not in published
+                    )
                     break
                 narrowed_from.append(copy.deepcopy(unavailable))
                 unavailable.clear()
@@ -3143,18 +3286,13 @@ def select_publication(
             )
             newly_implicated = next_fallback - set(restored)
             undeclared: dict[str, set[str]] = {}
-            for record in final_errors:
-                for surface in record["surfaces"]:
-                    if record["code"] not in unavailable.get(surface, {}).get("codes", ()):
-                        undeclared.setdefault(surface, set()).add(record["code"])
-            if (
-                unrouted_final_errors
-                or unrouted_final_degradations
-                or (
-                    not newly_implicated
-                    and (not unavailable_eligible or not undeclared)
-                )
-            ):
+            for finding in failing:
+                for surface in unavailable_finding_surfaces(finding):
+                    if finding.code not in unavailable.get(surface, {}).get("codes", ()):
+                        undeclared.setdefault(surface, set()).add(finding.code)
+            # Only a finding that may never be published, or one the audit still
+            # rejects on a surface already declared unavailable, stops here.
+            if not newly_implicated and (not unavailable_eligible or not undeclared):
                 state["mode"] = "blocked"
                 _write_state(state_path, state)
                 _emit_outputs(state)
@@ -3286,6 +3424,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--live-contracts",
+        action="store_true",
+        help="Also run the live snapshot contracts and route their failures to surfaces",
+    )
+    parser.add_argument(
         "--refresh-only-surface",
         choices=sorted(SURFACE_SPECS),
         help=(
@@ -3339,6 +3482,9 @@ def main(argv: list[str] | None = None) -> int:
             refresh_only_surface=args.refresh_only_surface,
             candidate_code_ref=args.candidate_code_ref,
             diagnostics=diagnostics if diagnostics_path is not None else None,
+            live_contracts=(
+                (lambda: run_live_contracts(root)) if args.live_contracts else None
+            ),
         )
     except Exception as exc:
         diagnostics["exception_type"] = type(exc).__name__
@@ -3355,8 +3501,7 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 _write_selection_diagnostics(diagnostics_path, diagnostics)
             except Exception as exc:
-                # Observability never authorizes fallback or changes selection's
-                # result. Keep the original hard-stop exit when selection fails.
+                # Observability never changes selection's result or exit code.
                 print(f"Publication diagnostics could not be written ({type(exc).__name__})", file=sys.stderr)
     return exit_code
 

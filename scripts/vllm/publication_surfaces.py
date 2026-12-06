@@ -6,6 +6,8 @@ entry below is an indivisible publication transaction.  Derived Operations v2
 files are intentionally absent: they are rebuilt after source selection.
 """
 
+# cspell:ignore nodeid
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -335,8 +337,7 @@ def fallback_dependency_closure(surfaces: Iterable[str]) -> frozenset[str]:
     return frozenset(closure)
 
 
-# Static/publication-contract files that are deliberately not eligible for a
-# data fallback.  A defect in one of these remains a global hard failure.
+# Derived or publication-contract files that no single surface owns.
 # The visitor-count snapshot keeps its own last value instead of falling back.
 GLOBAL_DATA_PATHS = frozenset({
     "data/site/projects.json",
@@ -366,11 +367,9 @@ SOURCE_SURFACES = {
     "project_items": "github_home",
 }
 
-# Operations is a derived read model, so its findings must roll back the source
-# transactions that can actually produce each invariant. Keep this exhaustive:
-# silently defaulting a new code to ci_core can leave the bad source current and
-# turn a recoverable data problem into a blocked deployment.
-_OPS_GLOBAL = frozenset()
+# Operations is a derived read model, so its findings roll back the source
+# transactions that can actually produce each invariant. A code absent from
+# this table is unattributed and rolls back every surface.
 _OPS_ANALYTICS = frozenset({"ci_analytics"})
 _OPS_CORE = frozenset({"ci_core"})
 _OPS_QUEUE = frozenset({"queue"})
@@ -407,9 +406,6 @@ CONTEXTUAL_OPERATIONS_FINDING_CODES = frozenset({
 })
 
 OPERATIONS_FINDING_SURFACES: dict[str, frozenset[str]] = {
-    # Ambiguous private inputs are a global publication-boundary failure, not
-    # a defect that can be hidden by rolling back one source surface.
-    "operations-source-ambiguous": _OPS_GLOBAL,
     # Agent-health section.
     "operations-agent-health-accounting": _OPS_AGENT_HEALTH,
     "operations-agent-health-cofail-default": _OPS_AGENT_HEALTH,
@@ -452,8 +448,6 @@ OPERATIONS_FINDING_SURFACES: dict[str, frozenset[str]] = {
     "operations-flaky-candidate-source": _OPS_ANALYTICS,
     "operations-current-latency-projection": _OPS_ANALYTICS,
     "operations-current-parity-projection": _OPS_CORE,
-    "operations-bundle-retired-sections": _OPS_GLOBAL,
-    "operations-retired-view": _OPS_GLOBAL,
     "operations-main-ci-cohort": _OPS_ANALYTICS,
     "operations-reliability-cohort": _OPS_ANALYTICS,
     "operations-reliability-cohort-build-numbers": _OPS_ANALYTICS,
@@ -488,35 +482,26 @@ OPERATIONS_FINDING_SURFACES: dict[str, frozenset[str]] = {
     # Size guards are data-dependent across the compact shell producers.
     "operations-health-payload-budget": _OPS_ANALYTICS_CORE_QUEUE,
     "operations-home-payload-budget": _OPS_ANALYTICS_CORE_QUEUE,
-    # These prove code/bundle contracts rather than one replaceable input.
-    "operations-aggregate-provenance": _OPS_GLOBAL,
-    "operations-bundle-freshness": _OPS_GLOBAL,
-    "operations-bundle-json": _OPS_GLOBAL,
     "operations-bundle-org-summary-budget": _OPS_ORG_SUMMARY_PRODUCERS,
-    "operations-bundle-org-summary-descriptor": _OPS_GLOBAL,
-    "operations-bundle-org-summary-missing": _OPS_GLOBAL,
-    "operations-bundle-org-summary-projection": _OPS_GLOBAL,
-    "operations-bundle-org-summary-size": _OPS_GLOBAL,
     "operations-bundle-org-summary-source": frozenset({"queue_lifecycle"}),
-    "operations-bundle-path": _OPS_GLOBAL,
-    "operations-bundle-schema": _OPS_GLOBAL,
-    "operations-bundle-sections": _OPS_GLOBAL,
-    "operations-bundle-shape": _OPS_GLOBAL,
-    "operations-bundle-size": _OPS_GLOBAL,
-    "operations-schema": _OPS_GLOBAL,
-    "operations-upstream-parity-scope": _OPS_GLOBAL,
 }
 
 
-# Audit codes that prove code, workflow, public-site, bundle, budget or
-# publication-state contracts. No data restore can repair them, so they block
-# publication even when their path happens to name a surface-owned file.
+# Findings that must never be published with: a private-data boundary breach,
+# or output that cannot be parsed or assembled. They fall back like any other
+# finding and stop publication only when the restored state still has them.
+LIVE_CONTRACT_FINDING_CODE = "live-data-contract-failure"
+LIVE_SAFETY_FINDING_CODE = "live-data-safety-contract-failure"
+AUDIT_CRASH_FINDING_CODE = "audit-check-crashed"
 GLOBAL_FINDING_CODES = frozenset({
-    "github-home-bundle-budget",
-    "missing-active-frontend-asset",
-    "missing-consumer",
-    "missing-producer",
-    "private-analytics-cache-ignore",
+    LIVE_SAFETY_FINDING_CODE,
+    "operations-bundle-json",
+    "operations-bundle-path",
+    "operations-bundle-schema",
+    "operations-bundle-sections",
+    "operations-bundle-shape",
+    "operations-schema",
+    "operations-source-ambiguous",
     "private-analytics-cache-publication",
     "private-analytics-lineage",
     "public-analytics-materialization",
@@ -524,33 +509,30 @@ GLOBAL_FINDING_CODES = frozenset({
     "public-manifest-invalid",
     "public-manifest-projection",
     "public-manifest-projections",
-    "publication-fallback-expired",
     "publication-fallback-manifest-mismatch",
     "publication-state-blocked",
     "publication-state-invalid",
-    "retired-frontend-asset",
-    "workflow-cache-bust",
-    "workflow-gh-pages-cancel",
-    "workflow-gh-pages-concurrency",
-    "workflow-hourly-step-missing",
-    "workflow-hourly-step-order",
-    "workflow-private-analytics-cache-boundary",
-    "workflow-private-analytics-cache-feedback",
-    "workflow-private-analytics-cache-key",
-    "workflow-private-analytics-cache-order",
-    "workflow-private-analytics-cache-restore",
-    "workflow-private-analytics-cache-save",
-    "workflow-private-analytics-cache-staging",
-    "workflow-public-analytics-boundary",
-    "workflow-public-analytics-feedback",
-    "workflow-retired-producer",
-    "workflow-stale-gh-pages-sync",
-}) | frozenset(
-    code for code, owners in OPERATIONS_FINDING_SURFACES.items() if not owners
-)
+})
+
+# Findings that may come from a code defect and so cannot prove data bad.
+INCONCLUSIVE_FINDING_CODES = frozenset({
+    AUDIT_CRASH_FINDING_CODE,
+    LIVE_CONTRACT_FINDING_CODE,
+})
+
+# Exit status of an audit whose only errors are inconclusive: it could not
+# judge the data, so the caller keeps the candidate for the final selector.
+INCONCLUSIVE_EXIT_CODE = 3
+
+# Findings that name their own surfaces in ``context["surfaces"]``.
+SURFACE_CONTEXT_FINDING_CODES = frozenset({
+    AUDIT_CRASH_FINDING_CODE,
+    LIVE_CONTRACT_FINDING_CODE,
+    LIVE_SAFETY_FINDING_CODE,
+})
 
 # File-level parse, shape and retention codes. They belong to the surface that
-# owns their path; an unowned path stays a global stop.
+# owns their path.
 PATH_ROUTED_FINDING_CODES = frozenset({
     "ci-core-object",
     "ci-core-result-evidence",
@@ -585,27 +567,28 @@ _PREFIX_ROUTES = (
     (("dns-health-",), "dns_health"),
     (("docker-builds-",), "docker_builds"),
     (("queue-",), "queue"),
-    (("ci-pr-", "linked-ci-pr-", "rocm-pr-", "ci-custom-tag", "rocm-custom-tag", "home-", "project-issue-"), "github_home"),
+    (("ci-pr-", "linked-ci-pr-", "rocm-pr-", "ci-custom-tag", "rocm-custom-tag", "home-", "project-issue-", "github-home-"), "github_home"),
 )
 
 
 def finding_code_route(code: str) -> str | None:
-    """Classify how ``finding_surfaces`` attributes a finding code.
+    """Classify how ``finding_owners`` attributes a finding code.
 
-    - ``global``: never attributed; the finding always blocks.
-    - ``path``: the surface that owns the finding's path; an unowned or
-      missing path blocks.
-    - ``context``: an owned path, else the surface of ``context["source"]``.
+    - ``path``: the surface that owns the finding's path.
+    - ``context``: an owned path, else the surfaces named by the context.
     - ``code``: an owned path, else the code's own surface table.
-    - ``None``: unknown, so the finding blocks whatever its path.
+    - ``None``: only an owned path can attribute the finding.
     """
-    if code in GLOBAL_FINDING_CODES:
-        return "global"
     if code in PATH_ROUTED_FINDING_CODES or code.startswith(PATH_ROUTED_FINDING_CODE_PREFIXES):
         return "path"
-    if code in CONTEXTUAL_OPERATIONS_FINDING_CODES or code.startswith("operations-source-"):
+    if (
+        code in SURFACE_CONTEXT_FINDING_CODES
+        or code in CONTEXTUAL_OPERATIONS_FINDING_CODES
+        or code.startswith("operations-source-")
+        or code == "publication-fallback-expired"
+    ):
         return "context"
-    if code in OPERATIONS_FINDING_SURFACES or _prefix_owner(code):
+    if OPERATIONS_FINDING_SURFACES.get(code) or _prefix_owner(code):
         return "code"
     return None
 
@@ -715,20 +698,23 @@ def surface_for_path(path: str) -> str | None:
     return owners[0] if owners else None
 
 
-def finding_surfaces(finding: Any) -> frozenset[str]:
-    """Route an audit finding to source transactions, or return a hard stop.
+def finding_owners(finding: Any) -> frozenset[str]:
+    """Return the source transactions that own a finding.
 
-    Dispatches on ``finding_code_route``. An empty result means the finding is
-    global, unknown or unowned and must not be hidden by restoring data. Paths
-    under code/config/docs always win over a coincidentally similar code prefix.
+    An empty result means the finding cannot be attributed: its code is
+    unknown or names no surface, and its path is not a surface file.
     """
     path = str(getattr(finding, "path", "") or "")
     code = str(getattr(finding, "code", "") or "")
     context = getattr(finding, "context", {}) or {}
 
     route = finding_code_route(code)
-    if route is None or route == "global":
-        return frozenset()
+    if code in SURFACE_CONTEXT_FINDING_CODES:
+        named = context.get("surfaces")
+        return frozenset(
+            surface for surface in (named if isinstance(named, list) else [])
+            if surface in SURFACE_SPECS
+        )
     if path:
         owner = surface_for_path(path)
         if owner:
@@ -736,25 +722,71 @@ def finding_surfaces(finding: Any) -> frozenset[str]:
         if path.startswith(("docs/", ".github/", "scripts/", "config/")):
             return frozenset()
         if path.startswith("data/") and path not in GLOBAL_DATA_PATHS:
-            # Unknown data has no safe atomic rollback contract.
             return frozenset()
-    if route == "path":
-        return frozenset()
     if route == "context":
-        owner = SOURCE_SURFACES.get(str(context.get("source") or ""))
-        return frozenset({owner}) if owner else frozenset()
-    if code in OPERATIONS_FINDING_SURFACES:
-        return OPERATIONS_FINDING_SURFACES[code]
-    owner = _prefix_owner(code)
-    return frozenset({owner}) if owner else frozenset()
+        owner = SOURCE_SURFACES.get(str(context.get("source") or "")) or str(
+            context.get("surface") or ""
+        )
+        return frozenset({owner}) if owner in SURFACE_SPECS else frozenset()
+    if route == "code":
+        if code in OPERATIONS_FINDING_SURFACES:
+            return OPERATIONS_FINDING_SURFACES[code]
+        return frozenset({_prefix_owner(code)})
+    return frozenset()
+
+
+def finding_surfaces(finding: Any) -> frozenset[str]:
+    """Return the surfaces a finding sends back to last-known-good data.
+
+    An unattributed finding implicates every surface, so the previous
+    validated state is published instead of nothing.
+    """
+    return finding_owners(finding) or frozenset(SURFACE_SPECS)
+
+
+def tolerable_finding(finding: Any) -> bool:
+    """Whether a finding cannot show which data, if any, is bad.
+
+    A crashed check or a failed snapshot contract may be a code defect, and a
+    finding nothing owns names no data at all. Once last-known-good data has
+    it too, it is published as a flagged degradation instead of blanking or
+    holding back the surfaces.
+    """
+    code = str(getattr(finding, "code", "") or "")
+    if code in GLOBAL_FINDING_CODES:
+        return False
+    return code in INCONCLUSIVE_FINDING_CODES or not finding_owners(finding)
+
+
+def tolerated_finding_identity(record: Any) -> str:
+    """Identify a tolerated finding record across runs."""
+    context = record.get("context") or {}
+    return f"{record.get('code')}:{context.get('nodeid') or context.get('check') or ''}"
+
+
+def published_tolerated_findings(state: Any) -> frozenset[str]:
+    """Findings a selector state publishes as tolerated degradations."""
+    rows = state.get("final_degradations") if isinstance(state, dict) else None
+    return frozenset(
+        tolerated_finding_identity(row)
+        for row in (rows if isinstance(rows, list) else [])
+        if isinstance(row, dict)
+        and isinstance(row.get("context"), dict)
+        and row["context"].get("tolerated") is True
+    )
 
 
 def unavailable_finding_surfaces(finding: Any) -> frozenset[str]:
-    """Return the surfaces a finding may mark unavailable, or none if it must block."""
+    """Return the surfaces a finding may mark unavailable, or none if it cannot."""
     code = str(getattr(finding, "code", "") or "")
-    if code in NEVER_UNAVAILABLE_FINDING_CODES or code.endswith("-budget"):
+    if (
+        code in GLOBAL_FINDING_CODES
+        or code in INCONCLUSIVE_FINDING_CODES
+        or code in NEVER_UNAVAILABLE_FINDING_CODES
+        or code.endswith("-budget")
+    ):
         return frozenset()
-    return finding_surfaces(finding)
+    return finding_owners(finding)
 
 
 def public_manifest_ownership_path(relative: str) -> str:

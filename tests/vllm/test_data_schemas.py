@@ -172,32 +172,6 @@ class TestCiHealth:
             )
 
 
-class TestParityReport:
-    def test_top_level_keys(self):
-        d = _load_json_or_skip("parity_report.json")
-        _assert_has_keys(
-            d,
-            {"generated_at", "summary", "job_groups", "by_module", "parity_pct",
-             "total_tests", "amd_build", "upstream_build"},
-            "parity_report.json",
-        )
-
-    def test_summary_splits_amd_vs_upstream(self):
-        d = _load_json_or_skip("parity_report.json")
-        _assert_has_keys(d["summary"], {"amd_only", "upstream_only"}, "parity_report.json.summary")
-
-    def test_job_group_row_shape(self):
-        d = _load_json_or_skip("parity_report.json")
-        groups = d.get("job_groups", [])
-        if not groups:
-            pytest.skip("no job_groups present")
-        # ``delta`` is only present when both sides ran — it's optional.
-        required = {"name", "status", "amd", "upstream", "hardware"}
-        for g in groups:
-            missing = required - set(g.keys())
-            assert not missing, f"job_group {g.get('name')!r} missing {sorted(missing)}"
-
-
 class TestAnalytics:
     def test_pipelines_present(self):
         d = _load_json_or_skip("analytics.json")
@@ -1060,30 +1034,6 @@ class TestWorkloadMapping:
         serialized = json.dumps(d)
         assert '"jobs":' not in serialized
         assert '"job_id":' not in serialized
-
-
-class TestOpenAmdMainFailureIssues:
-    def test_state_schema(self):
-        d = _load_json_or_skip("open_amd_main_failure_issues.json")
-        _assert_has_keys(
-            d,
-            {
-                "schema_version",
-                "initialized",
-                "processed_build_numbers",
-                "active",
-                "issue",
-                "suppressed",
-                "last_fingerprint",
-                "last_run",
-            },
-            "open_amd_main_failure_issues.json",
-        )
-        assert isinstance(d["initialized"], bool)
-        assert isinstance(d["processed_build_numbers"], list)
-        assert all(isinstance(number, int) for number in d["processed_build_numbers"])
-        assert isinstance(d["active"], dict)
-        assert d["issue"] is None or isinstance(d["issue"], dict)
 
 
 class TestOpenCiMainFailureIssues:

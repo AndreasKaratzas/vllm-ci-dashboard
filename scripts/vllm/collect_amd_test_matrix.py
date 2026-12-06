@@ -42,7 +42,7 @@ from vllm.amd_nightly_handoff import (  # noqa: E402
     load_frozen_build_snapshot,
 )
 from vllm.dashboard_storage_budget import writer_max_bytes  # noqa: E402
-from vllm.main_ci_definitions import amd_source_steps, is_cpu_only_definition, load_snapshot  # noqa: E402
+from vllm.main_ci_definitions import amd_source_steps, is_cpu_only_definition, load_snapshot, skipped_definitions  # noqa: E402
 from vllm.pipelines import _job_queue, is_amd_ci_job  # noqa: E402
 from vllm.ci.analyzer import (  # noqa: E402
     _AMD_RUNTIME_POOL_SUFFIX_RE,
@@ -2075,6 +2075,11 @@ def main() -> None:
         "job_scope": "amd_gpu", "hardware_scope": "amd_mi_gpu",
         "runtime_source_commit_sha": (latest_build or {}).get("commit"),
         "commit_sha": source_snapshot.commit_sha if source_snapshot is not None else None})
+    skipped = skipped_definitions(source_snapshot) if source_snapshot is not None else []
+    if skipped:
+        matrix["source"]["skipped_definitions"] = skipped[:50]
+        matrix["source"]["skipped_definition_count"] = len(skipped)
+        print(f"::warning::Skipped {len(skipped)} unreadable main CI definitions: {skipped[:5]}")
 
     out_path = output / "amd_test_matrix.json"
     matrix = publish_matrix(

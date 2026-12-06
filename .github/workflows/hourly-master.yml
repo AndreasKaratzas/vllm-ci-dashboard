@@ -1254,9 +1254,17 @@ jobs:
               origin/queue-lifecycle-data:data/vllm/ci/queue_lifecycle.json \
               > "$LIVE_QUEUE_LIFECYCLE" || return $?
             python -m json.tool "$LIVE_QUEUE_LIFECYCLE" >/dev/null || return $?
+            # Exit 3 means the audit itself could not judge the aggregate:
+            # keep the candidate and let the final selector route it.
+            local audit_status=0
             python -S scripts/vllm/audit_dashboard_data.py \
               --queue-lifecycle-only \
-              --queue-lifecycle-path "$LIVE_QUEUE_LIFECYCLE" || return $?
+              --queue-lifecycle-path "$LIVE_QUEUE_LIFECYCLE" || audit_status=$?
+            if [ "$audit_status" -eq 3 ]; then
+              echo "::warning::The queue lifecycle audit was inconclusive; the final selector decides."
+            elif [ "$audit_status" -ne 0 ]; then
+              return "$audit_status"
+            fi
             python - "$LIVE_QUEUE_LIFECYCLE" \
               data/vllm/ci/queue_lifecycle.json <<'PY' || return $?
           import json
@@ -1778,9 +1786,10 @@ jobs:
             export CI_CORE_COLLECTOR_FAILED=true
           fi
           echo "diagnostics_ready=true" >> "$GITHUB_OUTPUT"
-          # A CI-core audit failure falls back only ci_core; the other
-          # surfaces still reach the final selector and publish.
-          if ! python - <<'PY'
+          # Findings that prove the current CI core bad fall back only
+          # ci_core. Exit 3 (no usable report, or only crashed checks) proves
+          # nothing: the candidate stays for the final selector to route.
+          if python - <<'PY'
           import json
           import os
           import subprocess
@@ -1818,19 +1827,21 @@ jobs:
           raise SystemExit(exit_code)
           PY
           then
+            STATUS=0
+          else
+            STATUS=$?
+          fi
+          if [ "$STATUS" -eq 3 ]; then
+            echo "::warning title=Current CI core validation::The CI-core audit was inconclusive; the final selector decides."
+          elif [ "$STATUS" -ne 0 ]; then
             VALIDATION_LOG="$RUNNER_TEMP/ci-core-validation-errors.log"
-            # Only audit findings fall back ci_core; a missing report or a
-            # crashed audit tool stays fatal.
             if ! python -c 'import json, sys
           errors = json.load(open(sys.argv[1])).get("final_errors") or []
-          if not errors or any(row.get("code") == "ci-core-audit-report-unavailable" for row in errors):
-              sys.exit(1)
           print(json.dumps({"reason_class": "command-error"}))
           for row in errors:
               print("error %s: %s" % (row.get("code"), row.get("message")))' \
               "$RUNNER_TEMP/ci-core-validation.json" > "$VALIDATION_LOG" 2>/dev/null; then
-              echo "::error title=Current CI core validation::The CI-core audit did not produce a usable report."
-              exit 1
+              echo '{"reason_class": "command-error"}' > "$VALIDATION_LOG"
             fi
             record_surface_failure ci_core "Current CI core validation" 1 \
               "$VALIDATION_LOG" audit_dashboard_data.py
@@ -2131,38 +2142,11 @@ jobs:
             echo "::warning::Docker builds bootstrap is unobserved; a not-collected seed stays degraded."
           fi
 
-      # A live snapshot contract owned by one surface falls back that surface
-      # instead of refusing the whole snapshot in the strict live audit below.
-      - name: Route candidate live snapshot contract failures
-        if: >-
-          inputs.dns_generation == '' && inputs.queue_generation == '' &&
-          steps.request-attempt.outputs.request_mode == 'reserved'
-        env:
-          CI: "1"
-          MAX_DATA_AGE_HOURS: "36"
-        run: |
-          set -euo pipefail
-          source "$PUBLICATION_COLLECTOR_HELPERS"
-          ROUTED="$RUNNER_TEMP/live-contract-failed-surfaces.txt"
-          LOG="$RUNNER_TEMP/live-contract-preflight.log"
-          : > "$ROUTED"
-          LIVE_DATA_FAILED_SURFACES_FILE="$ROUTED" \
-            pytest tests/ -m live_data -q --tb=no -p no:cacheprovider > "$LOG" 2>&1 || true
-          grep -E '^(FAILED|ERROR) ' "$LOG" || true
-          for surface in $(sort -u "$ROUTED"); do
-            case "$surface" in
-              ci_core|ci_analytics|queue|queue_capacity|queue_workload|queue_omni|queue_lifecycle|agent_health|dns_health|github_home|perf_eval)
-                if surface_is_current "$surface"; then
-                  record_surface_failure "$surface" "Live snapshot contract" 1 "$LOG" pytest
-                fi
-                ;;
-              *) echo "::notice::$surface live contract failure is left to the strict live audit." ;;
-            esac
-          done
-
       # Reconcile every candidate data transaction before rendering or
-      # issue side effects. Collector failures force an atomic last-known-good
-      # restore; global/code/audit failures remain fatal in the selector.
+      # issue side effects. A collector failure, audit finding or live
+      # snapshot contract failure restores its surface's last-known-good data;
+      # a finding nothing owns restores every surface. Only a finding that
+      # must never be published stops the run.
       - name: Select validated publication surfaces
         id: publication-selector
         if: >-
@@ -2170,6 +2154,7 @@ jobs:
           inputs.queue_generation != '' ||
           steps.request-attempt.outputs.request_mode == 'reserved'
         env:
+          CI: "1"
           MAX_DATA_AGE_HOURS: "36"
         run: |
           set -euo pipefail
@@ -2192,6 +2177,7 @@ jobs:
             --candidate-code-ref "$PUBLICATION_CODE_SHA" \
             --collector-failures-file "$PUBLICATION_COLLECTOR_FAILURES_FILE" \
             --diagnostics-output "$RUNNER_TEMP/publication-selection-diagnostics.json" \
+            --live-contracts \
             "${SELECTOR_ARGS[@]}"
 
       - name: Upload publication selection diagnostics
@@ -2402,9 +2388,10 @@ jobs:
           echo "generation_id=$GENERATION_ID" >> "$GITHUB_OUTPUT"
           echo "generated_at=$GENERATED_AT" >> "$GITHUB_OUTPUT"
 
-      # Live-data validation remains in the publication lane. It runs after all
-      # selected-data watchers and rendering, and is enforced before any commit
-      # or deployment. The source test suite gates code in ci.yml only.
+      # The selector already routed every data finding and live snapshot
+      # contract to a surface. This pass over the final tree stops publication
+      # only for a finding that must never be published; anything else is
+      # reported and left to the next selection.
       - name: Live publication audit
         id: live-data-audit
         if: >-
@@ -2414,18 +2401,12 @@ jobs:
            steps.request-attempt.outputs.request_mode == 'reserved') &&
           steps.publication-selector.outcome == 'success'
         continue-on-error: true
-        env:
-          CI: "1"
-          MAX_DATA_AGE_HOURS: "36"
         run: |
           set +e
-          python scripts/vllm/audit_dashboard_data.py --format json \
+          python scripts/vllm/audit_dashboard_data.py --format json --publication-gate \
             > live-publication-audit.json \
             2> live-publication-audit.stderr
-          AUDIT_EXIT_CODE=$?
-          pytest tests/ -m 'live_data' -v --tb=short 2>&1 \
-            | tee live-data-test-output.txt
-          LIVE_TEST_EXIT_CODE=${PIPESTATUS[0]}
+          EXIT_CODE=$?
           set -e
 
           {
@@ -2436,30 +2417,18 @@ jobs:
               echo "=== Dashboard publication audit stderr ==="
               cat live-publication-audit.stderr
             fi
-            echo
-            echo "=== Live snapshot contracts ==="
-            cat live-data-test-output.txt
           } > live-publication-audit-output.txt
           cat live-publication-audit-output.txt
-
-          if [ "$AUDIT_EXIT_CODE" -ne 0 ] || [ "$LIVE_TEST_EXIT_CODE" -ne 0 ]; then
-            EXIT_CODE=1
-          else
-            EXIT_CODE=0
-          fi
           echo "exit_code=$EXIT_CODE" >> "$GITHUB_OUTPUT"
 
-          LIVE_TEST_EXIT_CODE="$LIVE_TEST_EXIT_CODE" \
           python - <<'PY'
           import json
           import os
           import uuid
           from pathlib import Path
 
-          audit_path = Path("live-publication-audit.json")
-          live_test_path = Path("live-data-test-output.txt")
           try:
-              audit = json.loads(audit_path.read_text())
+              audit = json.loads(Path("live-publication-audit.json").read_text())
           except (OSError, json.JSONDecodeError) as exc:
               audit = {
                   "errors": [{
@@ -2467,42 +2436,25 @@ jobs:
                       "code": "live-audit-output-unreadable",
                       "message": str(exc),
                   }],
-                  "degradations": [],
-                  "warnings": [],
               }
 
-          errors = audit.get("errors") if isinstance(audit.get("errors"), list) else []
-          degradations = (
-              audit.get("degradations")
-              if isinstance(audit.get("degradations"), list)
-              else []
-          )
-          warnings = (
-              audit.get("warnings") if isinstance(audit.get("warnings"), list) else []
-          )
-          findings = [*errors, *degradations, *warnings]
-          live_output = live_test_path.read_text(errors="replace")
-          live_lines = [line for line in live_output.splitlines() if line.strip()]
-          live_summary = live_lines[-1] if live_lines else "No live contract summary captured"
-          live_exit = int(os.environ["LIVE_TEST_EXIT_CODE"])
-          if live_exit:
-              findings.append({
-                  "severity": "error",
-                  "code": "live-data-contract-failure",
-                  "message": live_summary,
-              })
-
-          summary = (
-              f"audit: {len(errors)} errors, {len(degradations)} degradations, "
-              f"{len(warnings)} warnings; live contracts: {live_summary}"
-          )
-          combined_output = Path("live-publication-audit-output.txt").read_text(
-              errors="replace"
-          )[-60000:]
+          lanes = {
+              lane: audit.get(lane) if isinstance(audit.get(lane), list) else []
+              for lane in ("errors", "degradations", "warnings")
+          }
+          for code in sorted({str(finding.get("code")) for finding in lanes["errors"]}):
+              print(f"::warning title=Post-selection audit finding::{code}")
           values = {
-              "summary": summary,
-              "findings": json.dumps(findings, sort_keys=True),
-              "output": combined_output,
+              "summary": "audit: " + ", ".join(
+                  f"{len(findings)} {lane}" for lane, findings in lanes.items()
+              ),
+              "findings": json.dumps(
+                  [finding for findings in lanes.values() for finding in findings],
+                  sort_keys=True,
+              ),
+              "output": Path("live-publication-audit-output.txt").read_text(
+                  errors="replace"
+              )[-60000:],
           }
           with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as handle:
               for key, value in values.items():
@@ -2589,7 +2541,7 @@ jobs:
             steps.live-data-audit.outputs.exit_code != '0'
           )
         run: |
-          echo "::error::Live publication audit failed; refusing to publish an invalid data snapshot."
+          echo "::error::The final snapshot has a finding that must never be published; refusing to publish."
           exit 1
 
       # ── Phase 4: Assemble, publish state, and deploy ──

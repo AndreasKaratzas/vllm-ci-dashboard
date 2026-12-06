@@ -83,6 +83,12 @@ jobs:
           timeout --signal=TERM --kill-after=15s 11m \
             pytest tests/ -m 'not live_data' -n auto -v --tb=short -o faulthandler_timeout=60 2>&1 | tee test-output.txt
 
+      # Workflow, frontend and lineage contracts depend only on the code, so
+      # they gate the code here and never a data publication.
+      - name: Audit code contracts
+        if: ${{ !cancelled() }}
+        run: python scripts/vllm/audit_dashboard_data.py --code-contract
+
       - name: Stage bounded test diagnostics
         if: always()
         timeout-minutes: 1

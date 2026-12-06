@@ -914,7 +914,7 @@ def test_prepare_rejects_source_tree_drift_and_expected_code_mismatch(
     with pytest.raises(state.DashboardStateError, match="untracked non-artifact"):
         state.create_parentless_commit(tmp_path, policy)
     (tmp_path / "scripts/untracked.py").unlink()
-    (tmp_path / "live-data-test-output.txt").write_text("allowed workflow artifact\n")
+    (tmp_path / "live-publication-audit-output.txt").write_text("allowed workflow artifact\n")
     assert state.create_parentless_commit(tmp_path, policy).state_tree == snapshot.state_tree
 
     other_sha = "f" * 40
