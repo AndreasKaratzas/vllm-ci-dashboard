@@ -7,6 +7,7 @@ import importlib.util
 import json
 import posixpath
 import re
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -290,6 +291,17 @@ def test_site_assembly_copies_allowlist_and_generated_sections(
         "surface_ids": ["ci"],
         "pending_surface_ids": [],
         "stale_minutes": public_status["stale_minutes"],
+        "core_data_as_of": None,
+        "core_stale_after": None,
+        "full_collection_failing": False,
+        "surfaces": {
+            "ci": {
+                "label": "CI health",
+                "data_as_of": None,
+                "failing_since": "2026-01-01T00:00:00Z",
+                "last_known_good": True,
+            }
+        },
         "affected_surface_count": 1,
         "fallback_surface_count": 1,
         "fresh_degraded_surface_count": 0,
@@ -493,6 +505,10 @@ def test_publication_status_projection_never_exposes_private_diagnostics() -> No
         "surface_ids",
         "pending_surface_ids",
         "stale_minutes",
+        "core_data_as_of",
+        "core_stale_after",
+        "full_collection_failing",
+        "surfaces",
         "affected_surface_count",
         "fallback_surface_count",
         "fresh_degraded_surface_count",
@@ -511,6 +527,126 @@ def test_publication_status_projection_never_exposes_private_diagnostics() -> No
         "private/path",
     ):
         assert private_value not in serialized
+
+
+SIX_FALLBACKS = json.loads(
+    (ROOT / "tests/vllm/fixtures/publication_state_six_fallbacks.json").read_text()
+)
+
+
+def test_publication_status_dates_the_data_not_the_publication() -> None:
+    """The real 2026-12-05 state: queue refreshes kept publishing 28h-old core data."""
+    payload = BUILD_SITE.project_publication_status(
+        SIX_FALLBACKS["publication_state"],
+        sources=SIX_FALLBACKS["sources"],
+        surface_times={"docker_builds": "2026-12-04T16:07:10Z", "dns_health": "bad"},
+    )
+
+    assert payload["generated_at"] == "2026-12-05T21:23:48Z"
+    assert payload["publication_blocked"] is False
+    assert payload["core_data_as_of"] == "2026-12-04T16:59:11Z"
+    assert payload["core_stale_after"] == "2026-12-04T19:59:11Z"
+    assert payload["full_collection_failing"] is True
+    assert list(payload["surfaces"]) == payload["surface_ids"]
+    assert payload["surfaces"]["ci_core"] == {
+        "label": "CI core health",
+        # The oldest collector clock; the upstream nightly's own time is not one.
+        "data_as_of": "2026-12-04T17:05:46Z",
+        "failing_since": "2026-12-04T23:22:01Z",
+        "last_known_good": True,
+    }
+    assert payload["surfaces"]["docker_builds"] == {
+        "label": "Docker builds",
+        "data_as_of": "2026-12-04T16:07:10Z",
+        "failing_since": "2026-12-04T22:32:03Z",
+        "last_known_good": False,
+    }
+
+
+@pytest.mark.parametrize(
+    ("core_age", "expected"),
+    [(timedelta(minutes=170), False), (timedelta(hours=28), True)],
+)
+def test_healthy_publication_still_reports_a_failing_full_collection(
+    core_age: timedelta, expected: bool
+) -> None:
+    """A full run that never reaches the selector leaves no state; the data clock tells."""
+    published = datetime(2026, 12, 5, 21, 0, tzinfo=timezone.utc)
+    collected = (published - core_age).isoformat().replace("+00:00", "Z")
+    payload = BUILD_SITE.project_publication_status(
+        {"mode": "current", "generated_at": "2026-12-05T21:00:00Z"},
+        sources={
+            "ci_health": {"timestamp": collected},
+            "queue_timeseries": {"timestamp": "2026-12-05T20:55:00Z"},
+            "analytics": {"timestamp": "not a time"},
+        },
+    )
+
+    assert payload["status"] == "healthy"
+    assert payload["core_data_as_of"] == collected
+    assert payload["full_collection_failing"] is expected
+    assert payload["surfaces"] == {}
+
+
+@pytest.mark.parametrize("surface", ["ci_core", "queue_workload"])
+def test_core_surface_on_last_known_good_inside_the_limit_is_not_a_failing_collection(
+    surface: str,
+) -> None:
+    """One failed candidate with 40-minute-old core data is a warning, not an outage."""
+    published = "2026-12-06T02:00:00Z"
+    payload = BUILD_SITE.project_publication_status(
+        {
+            "mode": "fallback",
+            "generated_at": published,
+            "degraded_surfaces": [surface],
+            "fallback_surfaces": [surface],
+            "degraded_since": {surface: published},
+            "fallback_since": {surface: published},
+        },
+        sources={"ci_health": {"timestamp": "2026-12-06T01:20:00Z"}},
+    )
+
+    assert payload["surfaces"][surface]["last_known_good"] is True
+    assert payload["core_stale_after"] == "2026-12-06T04:20:00Z"
+    assert payload["full_collection_failing"] is False
+
+
+def test_publication_status_reads_data_times_from_the_assembled_site(tmp_path: Path) -> None:
+    source, site = tmp_path / "data", tmp_path / "site"
+    _write(
+        source / PUBLICATION_STATE_INPUT,
+        json.dumps({
+            "mode": "fallback",
+            "generated_at": "2026-12-05T21:00:00Z",
+            "degraded_surfaces": ["ci_core", "queue_lifecycle"],
+            "fallback_surfaces": ["ci_core", "queue_lifecycle"],
+            "degraded_since": {"ci_core": "2026-12-04T23:00:00Z"},
+        }),
+    )
+    _write(
+        source / "vllm/ci/queue_lifecycle.json",
+        json.dumps({"generated_at": "2026-12-04T20:00:00Z"}),
+    )
+    _write(source / "vllm/ci/dns_failures.json", "not json")
+    _write(
+        site / "vllm/ci/operations_v2_manifest.json",
+        json.dumps({"shell": {"sources": {"ci_health": {"timestamp": "2026-12-04T17:00:00Z"}}}}),
+    )
+
+    BUILD_SITE.materialize_publication_status(source, site, {
+        "build_inputs": [PUBLICATION_STATE_INPUT],
+        "generated_files": [PUBLICATION_STATUS_OUTPUT],
+    })
+
+    payload = json.loads((site / PUBLICATION_STATUS_OUTPUT).read_text())
+    assert payload["core_data_as_of"] == "2026-12-04T17:00:00Z"
+    assert payload["surfaces"]["ci_core"]["data_as_of"] == "2026-12-04T17:00:00Z"
+    assert payload["surfaces"]["queue_lifecycle"] == {
+        "label": "Queue lifecycle",
+        "data_as_of": "2026-12-04T20:00:00Z",
+        "failing_since": None,
+        "last_known_good": True,
+    }
 
 
 def test_publication_status_projection_names_unavailable_surfaces_only_when_present() -> None:

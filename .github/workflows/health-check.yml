@@ -512,9 +512,8 @@ jobs:
               'affected_surfaces', 'affected_surface_count',
               'fallback_surface_count', 'fresh_degraded_surface_count',
             ];
-            const surfaceIdKeys = ['surface_ids', 'pending_surface_ids', 'stale_minutes'];
-            if (!(exactKeys(status, statusKeys) ||
-                  exactKeys(status, [...statusKeys, ...surfaceIdKeys])) ||
+            // Additive status fields must not hold an incident open.
+            if (!status || !statusKeys.every((key) => key in status) ||
                 ('surface_ids' in status &&
                  (!Array.isArray(status.surface_ids) || status.surface_ids.length !== 0)) ||
                 status.schema_version !== 1 || status.status !== 'healthy' ||

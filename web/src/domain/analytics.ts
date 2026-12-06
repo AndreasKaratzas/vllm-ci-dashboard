@@ -11,6 +11,7 @@ import {
   logicalTestGroupPresentation,
 } from './ciHealth'
 import { duration, integer, percent, shortDate, toneForState, value, type Rec, type Tone } from './format'
+import { coreObservedAt } from './freshness'
 import { hardwareDisplayLabel, isAmdMiHardware, isAmdRuntimeJob } from './health'
 import { nightlyFailureCount, nightlyFailureMovement } from './nightly'
 import { exactPipelineBuildUrl } from './urls'
@@ -456,8 +457,8 @@ export function amdHealthModel(amdHealth: Rec): AmdHealthModel {
 /** The groups view observes the latest AMD test signal; the other views observe the snapshot. */
 export function analyticsObservedAt(view: string, ops: Rec, amdHealth: Rec): unknown {
   if (view === 'agent-health') return (ops.amd_agent_health || {}).generated_at
-  if (view === 'groups') return (amdHealth.summary || {}).latest_observed_at || ops.generated_at
-  return ops.generated_at
+  if (view === 'groups') return (amdHealth.summary || {}).latest_observed_at || coreObservedAt(ops)
+  return coreObservedAt(ops)
 }
 
 // ---------------------------------------------------------------------------

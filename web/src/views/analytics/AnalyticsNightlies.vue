@@ -15,6 +15,7 @@ import { useClock } from '@/composables/useClock'
 import { useSubviewHeader } from '@/composables/useSubviewHeader'
 import { analyticsObservedAt, nightliesModel } from '@/domain/analytics'
 import { movementBuilds } from '@/domain/ciHealth'
+import { coreObservedAt } from '@/domain/freshness'
 import { integer, shortDate, value, type Rec } from '@/domain/format'
 import { currentAmdHealth } from '@/domain/health'
 import { amdNightlyPresentation, hasTestSignal, latestAmd, latestNightly, nightlyCountLabel, nightlyFailureCount, nightlyStateBadge, pendingState, signalNightly } from '@/domain/nightly'
@@ -38,7 +39,7 @@ const signal = computed<Rec | undefined>(() => signalNightly(model.value.rows))
 const notice = computed(() => latestNightly(model.value.rows))
 const now = useClock()
 const presentation = computed(() =>
-  amdNightlyPresentation(latest.value, currentAmdHealth(ops.value?.amd_test_health).summary || {}, ops.value?.generated_at, now.value),
+  amdNightlyPresentation(latest.value, currentAmdHealth(ops.value?.amd_test_health).summary || {}, coreObservedAt(ops.value), now.value),
 )
 const latestStatus = computed(() => pendingState(notice.value?.state) ?? presentation.value)
 const open = (build: Rec, scope?: Movement) => sheets.open(buildEvidenceDetail(build, { scope }))

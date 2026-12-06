@@ -12,6 +12,7 @@ import { useOperationSections } from '@/composables/useOperations'
 import { useQueryState } from '@/composables/useQueryState'
 import { useSheetStack } from '@/composables/useSheetStack'
 import { shortDate, type Rec } from '@/domain/format'
+import { coreObservedAt } from '@/domain/freshness'
 import { ciHealthPublicationRetentionMessage, latestAmd, signalNightly } from '@/domain/nightly'
 import { exactPipelineBuildUrl } from '@/domain/urls'
 import { useFreshness } from '@/features/freshness/useFreshness'
@@ -40,23 +41,23 @@ const header = computed<{ observedAt: unknown; action: { label: string; url: str
   const parity: Rec = o.test_group_parity || {}
   if (view.value === 'overview') {
     const url = exactPipelineBuildUrl(build.value, 'ci')
-    return { observedAt: url ? build.value.created_at || o.generated_at : o.generated_at, action: url ? { label: `Open AMD nightly #${build.value.number}`, url } : null }
+    return { observedAt: url ? build.value.created_at || coreObservedAt(o) : coreObservedAt(o), action: url ? { label: `Open AMD nightly #${build.value.number}`, url } : null }
   }
   if (view.value === 'parity') {
     const source: Rec = parity.source || {}
     const commit = source.main_commit || source.commit_sha || ''
     const url = source.main_commit_url || (commit ? `https://github.com/vllm-project/vllm/commit/${commit}` : '')
-    return { observedAt: parity.generated_at || o.generated_at, action: url ? { label: 'Open current main CI source', url } : null }
+    return { observedAt: parity.generated_at || coreObservedAt(o), action: url ? { label: 'Open current main CI source', url } : null }
   }
   if (view.value === 'mirrors') {
     const source: Rec = (parity.mirror_inventory || {}).source || {}
     const commit = source.current_definition_commit_sha || source.main_commit || ''
     return {
-      observedAt: parity.generated_at || o.generated_at,
+      observedAt: parity.generated_at || coreObservedAt(o),
       action: SOURCE_COMMIT.test(commit) ? { label: 'Open current main CI source', url: `https://github.com/vllm-project/vllm/commit/${commit}` } : null,
     }
   }
-  return { observedAt: o.generated_at, action: null }
+  return { observedAt: coreObservedAt(o), action: null }
 })
 
 const sourcesChip = useFreshness().chip(() => current.value.sources)

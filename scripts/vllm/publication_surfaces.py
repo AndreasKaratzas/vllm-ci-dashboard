@@ -585,7 +585,6 @@ def finding_code_route(code: str) -> str | None:
         code in SURFACE_CONTEXT_FINDING_CODES
         or code in CONTEXTUAL_OPERATIONS_FINDING_CODES
         or code.startswith("operations-source-")
-        or code == "publication-fallback-expired"
     ):
         return "context"
     if OPERATIONS_FINDING_SURFACES.get(code) or _prefix_owner(code):

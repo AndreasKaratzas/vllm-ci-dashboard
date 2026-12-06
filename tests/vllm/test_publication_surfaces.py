@@ -9,7 +9,7 @@ import hashlib
 import json
 import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Collection, Sequence
@@ -4383,11 +4383,14 @@ def _ci_fallback_since_repo(
     return repo, baseline, state_path, source
 
 
-def test_expired_fallback_is_published_unavailable_instead_of_blocking(
+def test_surface_failing_for_ten_days_still_publishes_last_known_good(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    original_since = "2000-01-01T00:00:00Z"
+    """Last-known-good data has no age limit: it stays published and labelled."""
+    original_since = (datetime.now(timezone.utc) - timedelta(days=10)).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
     repo, baseline, state_path, source = _ci_fallback_since_repo(
         tmp_path, monkeypatch, original_since
     )
@@ -4400,24 +4403,18 @@ def test_expired_fallback_is_published_unavailable_instead_of_blocking(
     )
 
     published = json.loads(state_path.read_text())
-    assert published["schema_version"] == 2
     assert published["mode"] == "fallback"
     assert published["fresh_degraded_surfaces"] == []
     assert published["fallback_surfaces"] == ["ci"]
     assert published["degraded_since"] == {"ci": original_since}
     assert published["fallback_since"] == {"ci": original_since}
-    assert published["unavailable_surfaces"] == ["ci"]
-    assert published["unavailable_reasons"] == {
-        "ci": {
-            "reason": "last-known-good-expired",
-            "codes": ["publication-fallback-expired"],
-        }
-    }
+    assert "unavailable_surfaces" not in published
+    assert published["final_errors"] == []
     assert source.read_text() == '{"version":"baseline"}\n'
 
 
 @pytest.mark.parametrize("original_since", ["2999-01-01T00:00:00Z", "not-a-time"])
-def test_corrupt_fallback_clock_blocks_instead_of_publishing_unavailable(
+def test_unreadable_fallback_clock_restarts_instead_of_blocking(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     original_since: str,
@@ -4431,20 +4428,120 @@ def test_corrupt_fallback_clock_blocks_instead_of_publishing_unavailable(
         "fallback_since": {"ci": original_since},
     })
 
-    with pytest.raises(selector_module.FallbackClockError):
-        selector_module.select_publication(
-            repo, baseline, state_path, forced_degraded=("ci",)
-        )
+    selector_module.select_publication(
+        repo, baseline, state_path, forced_degraded=("ci",)
+    )
 
     published = json.loads(state_path.read_text())
-    assert published["mode"] == "blocked"
+    assert published["mode"] == "fallback"
+    assert published["fallback_since"] == {"ci": published["generated_at"]}
     assert "unavailable_surfaces" not in published
-    assert [record["code"] for record in published["final_errors"]] == [
-        "publication-fallback-expired"
-    ]
+    assert source.read_text() == '{"version":"baseline"}\n'
 
 
-def test_clean_candidate_recovers_after_prior_fallback_expired(
+SIX_FALLBACKS = json.loads(
+    (Path(__file__).with_name("fixtures") / "publication_state_six_fallbacks.json").read_text()
+)
+
+
+@pytest.mark.parametrize("carried_expiry", [False, True], ids=["plain", "carried-expiry"])
+def test_queue_refresh_converges_with_six_surfaces_on_old_last_known_good(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    carried_expiry: bool,
+) -> None:
+    """The real 2026-12-05 state, aged ten days, publishes in one audit pass.
+
+    ``carried_expiry`` is the same state as the code before the age limit was
+    removed left it after 36 hours: every surface declared unavailable for its
+    age alone. Those surfaces return to labelled last-known-good data.
+    """
+    repo = tmp_path / "repo"
+    state_path = repo / "data/vllm/ci/publication_state.json"
+    state_path.parent.mkdir(parents=True)
+    published = {**SIX_FALLBACKS["publication_state"], "baseline_ref": "0" * 40}
+    now = datetime.now(timezone.utc)
+    shift = now - timedelta(days=10) - min(
+        datetime.fromisoformat(value) for value in published["degraded_since"].values()
+    )
+    for clocks in ("degraded_since", "fallback_since"):
+        published[clocks] = {
+            surface: (datetime.fromisoformat(value) + shift).strftime("%Y-%m-%dT%H:%M:%SZ")
+            for surface, value in published[clocks].items()
+        }
+    published["generated_at"] = (now - timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    fallback = published["fallback_surfaces"]
+    surfaces = [*published["degraded_surfaces"], "queue"]
+    payloads = {
+        surface: json.dumps({"surface": surface, "generation": "baseline"}).encode()
+        for surface in surfaces
+    }
+    relative = {surface: f"data/vllm/ci/{surface}.json" for surface in surfaces}
+    for surface in surfaces:
+        (repo / relative[surface]).write_bytes(payloads[surface])
+    state = {
+        **published,
+        "restored_paths": {surface: [relative[surface]] for surface in fallback},
+        "restored_manifest": {
+            surface: {relative[surface]: _manifest_descriptor(payloads[surface])}
+            for surface in fallback
+        },
+        "final_degradations": [],
+        "candidate_degradations": [],
+    }
+    if carried_expiry:
+        state |= {
+            "unavailable_surfaces": fallback,
+            "unavailable_since": dict.fromkeys(fallback, published["generated_at"]),
+            "unavailable_reasons": dict.fromkeys(fallback, {
+                "reason": "last-known-good-expired",
+                "codes": ["publication-fallback-expired"],
+            }),
+        }
+    state_path.write_text(json.dumps(state))
+    _git(repo, "init")
+    _git(repo, "config", "user.email", "publication-test@example.com")
+    _git(repo, "config", "user.name", "Publication Test")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "six surfaces on last-known-good data")
+    baseline = _git(repo, "rev-parse", "HEAD")
+    (repo / relative["queue"]).write_text('{"surface":"queue","generation":"fresh"}\n')
+    passes = []
+
+    class FallbackClockAudit(DashboardAudit):
+        def audit_publication_surface_files(self) -> None:
+            return None
+
+        def run(self):
+            passes.append(sorted(self.fallback_surfaces()))
+            self.accept_unavailable_surfaces()
+            return self.report
+
+    specs = {
+        surface: SurfaceSpec(required_paths=(relative[surface],)) for surface in surfaces
+    }
+    for module in (selector_module, audit_module, surfaces_module):
+        monkeypatch.setattr(module, "SURFACE_SPECS", specs)
+    monkeypatch.setattr(selector_module, "DashboardAudit", FallbackClockAudit)
+    monkeypatch.setattr(selector_module, "_rebuild_operations", lambda root: None)
+    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+
+    result = selector_module.select_publication(
+        repo, baseline, state_path, refresh_only_surface="queue"
+    )
+
+    assert result["mode"] == "mixed"
+    assert result["fallback_surfaces"] == fallback
+    assert result["fallback_since"] == published["fallback_since"]
+    assert result["fresh_degraded_surfaces"] == published["fresh_degraded_surfaces"]
+    assert result["final_errors"] == []
+    assert "unavailable_surfaces" not in result
+    assert json.loads((repo / relative["queue"]).read_text())["generation"] == "fresh"
+    assert all(found == fallback for found in passes)
+    assert len(passes) <= (4 if carried_expiry else 3)
+
+
+def test_clean_candidate_recovers_after_a_long_fallback(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -4516,19 +4613,13 @@ def test_clean_candidate_recovers_after_prior_fallback_expired(
     assert state["restored_manifest"] == {}
 
 
-@pytest.mark.parametrize(
-    ("source_timestamp", "expected_severity"),
-    [
-        ("2026-08-11T00:00:00Z", "warning"),
-        ("2026-08-10T23:59:59Z", "error"),
-    ],
-)
-def test_stale_source_fallback_is_bounded_at_36_hours(
+@pytest.mark.parametrize("source_timestamp", ["2026-08-11T00:00:00Z", "2026-08-02T00:00:00Z"])
+def test_stale_source_of_a_fallback_surface_is_a_warning_at_any_age(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     source_timestamp: str,
-    expected_severity: str,
 ) -> None:
+    expected_severity = "warning"
     _write_operations_fixture(tmp_path, source_timestamp)
     monkeypatch.setattr(
         audit_module,

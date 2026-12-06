@@ -17,7 +17,7 @@ import { useOperationSections } from '@/composables/useOperations'
 import { useQueryState } from '@/composables/useQueryState'
 import { useSheetStack } from '@/composables/useSheetStack'
 import { integer, rateText, reasonText, toneForState, type Rec } from '@/domain/format'
-import { areaSources } from '@/domain/freshness'
+import { areaSources, coreObservedAt } from '@/domain/freshness'
 import { HOME_EXCLUDED_ATTENTION, attentionLabel, currentAmdHealth, currentTestGroupParity } from '@/domain/health'
 import { attentionTone, nightlySeries, passRateTrend } from '@/domain/home'
 import { movementBuilds } from '@/domain/ciHealth'
@@ -62,7 +62,7 @@ const notice = computed(() => latestNightly(builds.value))
 const signalBuild = computed<Rec>(() => signalNightly(builds.value) || latestBuild.value)
 const signalUrl = computed(() => exactPipelineBuildUrl(signalBuild.value, 'ci'))
 const nightly = computed(() =>
-  amdNightlyPresentation(signalBuild.value, currentAmdHealth(ops.value?.amd_test_health).summary || {}, ops.value?.generated_at, now.value),
+  amdNightlyPresentation(signalBuild.value, currentAmdHealth(ops.value?.amd_test_health).summary || {}, coreObservedAt(ops.value), now.value),
 )
 const series = computed(() => nightlySeries(builds.value))
 const passRate = computed(() => passRateTrend(builds.value))

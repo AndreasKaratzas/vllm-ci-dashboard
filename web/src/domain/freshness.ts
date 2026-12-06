@@ -122,6 +122,15 @@ function summarize(rows: SourceFreshness[]): FreshnessSummary | null {
 
 const pick = (rows: SourceFreshness[], keys: readonly string[]) => rows.filter((row) => keys.includes(row.key))
 
+/**
+ * When the core data a view shows was collected. A queue or DNS refresh rebuilds the
+ * snapshot and restamps `generated_at` without collecting core data, so the oldest core
+ * collection time is preferred whenever the manifest publishes it.
+ */
+export function coreObservedAt(ops: Rec | null | undefined): unknown {
+  return ops?.core_generated_at || ops?.generated_at
+}
+
 /** Core collector data, including the all-main cohort clocks: as old as its oldest core source. */
 export function coreFreshness(rows: SourceFreshness[]): FreshnessSummary | null {
   return summarize(pick(rows, CORE_SOURCES))

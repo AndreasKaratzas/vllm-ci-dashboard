@@ -80,7 +80,6 @@ DEFAULT_STATE = Path("data/vllm/ci/publication_state.json")
 CODE_AUTHORED_STATE_ROOTS = ("dashboards", "README.md")
 PUBLICATION_STATE_MAX_BYTES = writer_max_bytes("publication_state")
 FULL_SHA_RE = re.compile(r"[0-9a-f]{40}")
-FALLBACK_MAX_AGE_HOURS = 36
 DECLARED_SURFACE_NAMES = frozenset(SURFACE_SPECS)
 COLLECTOR_FAILURE_SCHEMA_VERSION = 1
 COLLECTOR_REASON_CLASSES = frozenset({
@@ -129,20 +128,12 @@ QUEUE_SPLIT_SURFACES = frozenset({
     *QUEUE_COMPANION_SURFACES,
 })
 UNAVAILABLE_REASON = "candidate-and-last-known-good-failed"
-EXPIRED_UNAVAILABLE_REASON = "last-known-good-expired"
-EXPIRED_FALLBACK_CODE = "publication-fallback-expired"
 LIVE_CONTRACT_TIMEOUT_SECONDS = 900
 SELECTION_DIAGNOSTICS_MAX_BYTES = 256 * 1024
 SELECTION_FINDINGS_OUTPUT_MAX_BYTES = 32 * 1024
 DIAGNOSTIC_FINDING_FIELDS = (
     "candidate_errors", "candidate_degradations", "final_errors", "final_degradations",
 )
-
-
-class FallbackClockError(RuntimeError):
-    def __init__(self, findings: list[dict]):
-        super().__init__("last-known-good publication fallback clock is corrupt")
-        self.findings = findings
 
 
 def _bounded_text(value: object, *, limit: int) -> str:
@@ -1854,7 +1845,6 @@ def _baseline_publication_state(
         or len(set(degraded)) != len(degraded)
         or not FULL_SHA_RE.fullmatch(str(payload.get("baseline_ref") or ""))
         or _parse_utc(payload.get("generated_at")) is None
-        or payload.get("fallback_max_age_hours") != FALLBACK_MAX_AGE_HOURS
         or not isinstance(degraded_since, dict)
     ):
         raise RuntimeError("validated baseline publication state is inconsistent")
@@ -2104,12 +2094,15 @@ def _start_times(
     previous_surfaces = set((previous or {}).get(previous_surfaces_key) or [])
     previous_since = (previous or {}).get(previous_since_key) or {}
     current = now.strftime("%Y-%m-%dT%H:%M:%SZ")
-    return {
-        surface: str(previous_since[surface])
-        if surface in previous_surfaces
-        else current
-        for surface in sorted(surfaces)
-    }
+
+    def carried(surface: str) -> str:
+        # An unreadable or future clock restarts; it never stops publication.
+        since = _parse_utc(previous_since.get(surface))
+        if surface in previous_surfaces and since is not None and since <= now:
+            return str(previous_since[surface])
+        return current
+
+    return {surface: carried(surface) for surface in sorted(surfaces)}
 
 
 def _degraded_start_times(
@@ -2138,38 +2131,6 @@ def _fallback_start_times(
         previous_since_key="fallback_since",
         now=now,
     )
-
-
-def _expired_fallback_surfaces(
-    fallback_since: dict[str, str],
-    now: datetime,
-) -> set[str]:
-    """Fallback surfaces past the bound on silently serving last-known-good data.
-
-    An unparsable or future clock is corrupt state, not an expiry, and blocks.
-    """
-    expired = set()
-    corrupt = []
-    for surface, raw_since in sorted(fallback_since.items()):
-        since = _parse_utc(raw_since)
-        age_hours = (now - since).total_seconds() / 3600 if since else None
-        if age_hours is None or age_hours < -1:
-            corrupt.append({
-                "severity": "error",
-                "code": EXPIRED_FALLBACK_CODE,
-                "message": (
-                    f"{surface} has an invalid or future last-known-good clock "
-                    f"{_bounded_text(raw_since, limit=64)!r}"
-                ),
-                "path": DEFAULT_STATE.as_posix(),
-                "context": {"surface": surface, "since": raw_since},
-                "surfaces": [],
-            })
-        elif age_hours > FALLBACK_MAX_AGE_HOURS:
-            expired.add(surface)
-    if corrupt:
-        raise FallbackClockError(corrupt)
-    return expired
 
 
 def _baseline_paths(root: Path, ref: str, spec: SurfaceSpec) -> set[str]:
@@ -2813,7 +2774,9 @@ def select_publication(
         "fallback_surfaces": [],
         "degraded_since": {},
         "fallback_since": {},
-        "fallback_max_age_hours": FALLBACK_MAX_AGE_HOURS,
+        # Inert since the age limit was removed; code before that refuses a
+        # state without it.
+        "fallback_max_age_hours": 36,
         "collector_failures": preserved_collector_failures,
         "collector_failure_streaks": preserved_collector_streaks,
         "collector_incident_policy": preserved_collector_policy or {
@@ -2846,49 +2809,27 @@ def select_publication(
         # independently bounded recovery-state file omits diagnostic rows.
         diagnostics["_selection_state"] = state
 
-    def declare_expired_fallback_unavailable() -> None:
-        """Publish fallback data past its age bound as unavailable, never as current."""
-        fallback_since = _fallback_start_times(fallback, previous, now)
-        for surface in sorted(_expired_fallback_surfaces(fallback_since, now)):
-            declaration = unavailable.setdefault(
-                surface, {"reason": EXPIRED_UNAVAILABLE_REASON, "codes": []}
-            )
-            declaration["codes"] = sorted({*declaration["codes"], EXPIRED_FALLBACK_CODE})
-        _apply_surface_state(state, fresh_degraded, fallback, previous, now, unavailable)
-
     def accepted_unavailable_declarations(degradations: list[dict]) -> dict[str, dict]:
         """The declarations the terminal audit pass actually relied on.
 
         A surface whose last-known-good bytes now pass reverts to a plain
-        fallback; an expired one stays unavailable on its age alone.
+        fallback, however old those bytes are.
         """
         accepted: dict[str, set[str]] = {}
         for record in degradations:
             for surface in (record.get("context") or {}).get("unavailable_surfaces") or []:
                 accepted.setdefault(surface, set()).add(record["code"])
-        expired = _expired_fallback_surfaces(state["fallback_since"], now)
-        declarations = {}
-        for surface in sorted(unavailable):
-            codes = accepted.get(surface, set())
-            if surface in expired:
-                codes = codes | {EXPIRED_FALLBACK_CODE}
-            if not codes:
-                continue
-            declarations[surface] = {
-                "reason": (
-                    UNAVAILABLE_REASON
-                    if codes - {EXPIRED_FALLBACK_CODE}
-                    else EXPIRED_UNAVAILABLE_REASON
-                ),
-                "codes": sorted(codes),
-            }
-        return declarations
+        return {
+            surface: {"reason": UNAVAILABLE_REASON, "codes": sorted(accepted[surface])}
+            for surface in sorted(unavailable)
+            if accepted.get(surface)
+        }
 
     def restore_active_fallback() -> None:
         """Atomically restore and attest every not-yet-restored fallback lane."""
         nonlocal previous
         previous = prior_state()
-        declare_expired_fallback_unavailable()
+        _apply_surface_state(state, fresh_degraded, fallback, previous, now, unavailable)
         additional = fallback - set(restored)
         preflight = {
             surface: _baseline_payloads(
@@ -2994,7 +2935,7 @@ def select_publication(
         if not finding_owners(finding) and tolerable_finding(finding):
             # Remembered even when last-known-good data clears it, so the
             # next run publishes fresh data with a flag instead of holding
-            # every surface back until it expires.
+            # every surface back on last-known-good data.
             seen_ownerless.setdefault(
                 tolerated_finding_identity(finding.as_dict()),
                 _tolerated_record(finding, surfaces),
@@ -3340,17 +3281,13 @@ def select_publication(
             state["restored_manifest"] = (
                 _surface_manifest(root, restored) if restored else {}
             )
-            state["final_errors"] = (
-                exc.findings
-                if isinstance(exc, FallbackClockError)
-                else [{
-                    "severity": "error",
-                    "code": "publication-selection-failed",
-                    "message": _safe_detail_text(exc),
-                    "path": DEFAULT_STATE.as_posix(),
-                    "surfaces": [],
-                }]
-            )
+            state["final_errors"] = [{
+                "severity": "error",
+                "code": "publication-selection-failed",
+                "message": _safe_detail_text(exc),
+                "path": DEFAULT_STATE.as_posix(),
+                "surfaces": [],
+            }]
             _write_state(state_path, state)
             _emit_outputs(state)
         raise

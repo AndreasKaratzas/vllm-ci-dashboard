@@ -119,7 +119,6 @@ OPERATIONS_SOURCE_MAX_AGE_OVERRIDES = {
     # Project #39 is refreshed with the hourly GitHub Home collection.
     "project_items": 36,
 }
-PUBLICATION_FALLBACK_MAX_AGE_HOURS = 36
 # A dense lifecycle reconciliation is explicitly resumable across at most 16
 # 100-request attempts. Because 50-minute workflow runs are serialized, that
 # bound can take 13h20 after the first due attempt. Add the normal two-hour
@@ -1387,7 +1386,6 @@ class DashboardAudit:
             schema_version not in {1, 2}
             or not re.fullmatch(r"[0-9a-f]{40}", str(state.get("baseline_ref") or ""))
             or _parse_timestamp(state.get("generated_at")) is None
-            or state.get("fallback_max_age_hours") != PUBLICATION_FALLBACK_MAX_AGE_HOURS
         ):
             return reject(
                 "publication state has an invalid schema or common metadata"
@@ -1872,25 +1870,7 @@ class DashboardAudit:
 
         # Every legacy proof was verified in full above before retirement.
         fallback_surfaces -= set(RETIRED_SURFACES)
-        now = datetime.now(timezone.utc)
-        valid = True
-        for surface in sorted(fallback_surfaces - set(declared_unavailable)):
-            since = _parse_timestamp(fallback_since[surface])
-            age_hours = (now - since).total_seconds() / 3600 if since else float("inf")
-            if age_hours > PUBLICATION_FALLBACK_MAX_AGE_HOURS:
-                self.error(
-                    "publication-fallback-expired",
-                    (
-                        f"{surface} has used last-known-good data for {age_hours:.1f}h; "
-                        f"the hard limit is {PUBLICATION_FALLBACK_MAX_AGE_HOURS}h"
-                    ),
-                    self.rel(path),
-                    context={"surface": surface},
-                )
-                valid = False
-        self._fallback_surfaces_cache = (
-            frozenset(fallback_surfaces) if valid else frozenset()
-        )
+        self._fallback_surfaces_cache = frozenset(fallback_surfaces)
         self._unavailable_codes = {
             surface: codes
             for surface, codes in declared_unavailable.items()
@@ -2683,10 +2663,7 @@ class DashboardAudit:
                 if age_hours >= -1 and age_hours > max_age_hours:
                     source_surface = SOURCE_SURFACES.get(source_name)
                     context = {"source": source_name}
-                    if (
-                        source_surface in self.fallback_surfaces()
-                        and age_hours <= PUBLICATION_FALLBACK_MAX_AGE_HOURS
-                    ):
+                    if source_surface in self.fallback_surfaces():
                         self.warning(
                             "operations-stale-source-fallback",
                             (

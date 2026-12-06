@@ -341,7 +341,10 @@ post-restore error remain hard deployment stops.
 Attested fallback state is committed privately in
 `data/vllm/ci/publication_state.json`; restore paths and hashes never enter the
 public site. The state distinguishes fresh degraded surfaces from restored
-fallback surfaces. Only restored data has a 36-hour hard limit; a fresh
+fallback surfaces. Restored data has no age limit: a surface whose fresh
+candidate keeps failing serves its last-known-good data, labelled with its age,
+until a candidate passes, and is declared unavailable only when no
+last-known-good data exists or the audit rejects those bytes too. A fresh
 degradation remains publishable and keeps its fingerprinted CI incident open.
 `build_site.py` emits a sanitized `publication_status.json` so the dashboard
 can identify fresh degradation, fallback, mixed, and blocked states without
@@ -350,6 +353,13 @@ publishes their machine `surface_ids`, the `pending_surface_ids` that are not
 yet collected but progressing within their bound, and each surface's
 `stale_minutes` from `config/data_freshness_targets.json`; schema version 1 is
 unchanged and Site Health accepts a status without these three fields. The
+status also dates the data rather than the publication: `core_data_as_of` is the
+oldest core collection time, `core_stale_after` is when the first core source
+passes its stale limit, `full_collection_failing` is true when the publication
+is later than that limit (a queue or DNS refresh restamps `generated_at` without
+collecting core data), and
+`surfaces` gives each affected surface's `label`, `data_as_of`, `failing_since`
+and `last_known_good`. The
 docker builds seed is pending, not degraded, while `docker_builds_bootstrap.py`
 shows no `docker-builds-data` branch, a latest completed run that saved
 resumable progress, fewer unpublished attempts than the ledger's 16 per 25

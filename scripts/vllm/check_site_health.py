@@ -170,6 +170,14 @@ PUBLICATION_STATUS_SURFACE_ID_FIELDS = frozenset({
     "pending_surface_ids",
     "stale_minutes",
 })
+# How old the published data is and since when each affected surface has been
+# failing. Added to version 1; read by the dashboard banner, not judged here.
+PUBLICATION_STATUS_DATA_AGE_FIELDS = frozenset({
+    "core_data_as_of",
+    "core_stale_after",
+    "full_collection_failing",
+    "surfaces",
+})
 # Present only while the selector publishes surfaces as unavailable.
 PUBLICATION_STATUS_OPTIONAL_FIELDS = frozenset({
     "unavailable_surfaces",
@@ -1792,6 +1800,7 @@ def check_site_health(
                 - expected_fields
                 - PUBLICATION_STATUS_OPTIONAL_FIELDS
                 - PUBLICATION_STATUS_SURFACE_ID_FIELDS
+                - PUBLICATION_STATUS_DATA_AGE_FIELDS
             )
             if (
                 PUBLICATION_STATUS_SURFACE_ID_FIELDS & payload.keys()

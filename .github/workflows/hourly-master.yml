@@ -237,8 +237,6 @@ jobs:
 
       - name: Capture immutable main code
         id: publication-baseline
-        env:
-          MAX_DATA_AGE_HOURS: "36"
         run: |
           set -euo pipefail
           CODE_SHA=$(git rev-parse --verify 'HEAD^{commit}')
@@ -2155,7 +2153,6 @@ jobs:
           steps.request-attempt.outputs.request_mode == 'reserved'
         env:
           CI: "1"
-          MAX_DATA_AGE_HOURS: "36"
         run: |
           set -euo pipefail
           FORCED_SURFACES=$(sort -u "$PUBLICATION_FAILED_SURFACES_FILE" | paste -sd, -)

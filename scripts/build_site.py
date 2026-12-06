@@ -8,7 +8,7 @@ import json
 import re
 import shutil
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 from typing import Callable
 
@@ -26,7 +26,12 @@ from vllm.publication_limits import (
     PUBLICATION_MAX_FILES,
     PUBLICATION_MAX_TREE_BYTES,
 )
-from vllm.data_freshness_targets import surface_stale_minutes
+from vllm.data_freshness_targets import (
+    core_clock_sources,
+    load_freshness_targets,
+    source_stale_minutes,
+    surface_stale_minutes,
+)
 from vllm.publication_surfaces import (
     MANIFEST_SOURCE_SURFACES,
     PUBLICATION_SURFACE_LABELS,
@@ -44,6 +49,14 @@ SHELL_PAGES = ("index.html", "classic.html")
 CACHE_BUST_VALUE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 PUBLICATION_STATE_INPUT = "vllm/ci/publication_state.json"
 PUBLICATION_STATUS_OUTPUT = "vllm/ci/publication_status.json"
+OPERATIONS_MANIFEST_INPUT = "vllm/ci/operations_v2_manifest.json"
+# Surfaces the Operations manifest does not date, by the file that does.
+SURFACE_DATA_FILES = {
+    "dns_health": "vllm/ci/dns_failures.json",
+    "docker_builds": "vllm/ci/docker_builds.json",
+    "perf_eval": "vllm/perf_eval/perf_eval.json",
+    "queue_lifecycle": "vllm/ci/queue_lifecycle.json",
+}
 SITE_FILE_MAX_BYTES = PUBLICATION_MAX_BLOB_BYTES
 SITE_TOTAL_MAX_BYTES = PUBLICATION_MAX_TREE_BYTES
 SITE_MAX_FILES = PUBLICATION_MAX_FILES
@@ -342,12 +355,60 @@ def _safe_surface_labels(value: object) -> list[str]:
     return sorted(PUBLICATION_SURFACE_LABELS[surface] for surface in _safe_surface_ids(value))
 
 
-def project_publication_status(publication_state: object) -> dict:
+def _source_times(sources: object) -> dict[str, tuple[str, datetime]]:
+    """Validated collection times of the Operations manifest's sources."""
+    times = {}
+    for name, record in (sources.items() if isinstance(sources, dict) else ()):
+        value, parsed = _validated_public_timestamp(
+            record.get("timestamp") if isinstance(record, dict) else None
+        )
+        if value is not None and parsed is not None:
+            times[name] = (value, parsed)
+    return times
+
+
+def _surface_data_times(
+    source_times: dict[str, tuple[str, datetime]],
+    surface_times: object,
+) -> dict[str, str]:
+    """Oldest collection time of each surface's data, where one is published."""
+    upstream = {
+        name
+        for name, target in load_freshness_targets()["sources"].items()
+        if target.get("kind") == "upstream_activity"
+    }
+    oldest: dict[str, tuple[str, datetime]] = {}
+    for name, stamp in source_times.items():
+        surface = MANIFEST_SOURCE_SURFACES.get(name)
+        if surface is None or name in upstream:
+            continue
+        if surface not in oldest or stamp[1] < oldest[surface][1]:
+            oldest[surface] = stamp
+    result = {surface: stamp[0] for surface, stamp in oldest.items()}
+    for surface, value in (
+        surface_times.items() if isinstance(surface_times, dict) else ()
+    ):
+        public_value, _ = _validated_public_timestamp(value)
+        if surface in PUBLICATION_SURFACE_LABELS and public_value is not None:
+            result.setdefault(surface, public_value)
+    return result
+
+
+def project_publication_status(
+    publication_state: object,
+    *,
+    sources: object = None,
+    surface_times: object = None,
+) -> dict:
     """Create the small public status projection from private selector state.
 
     Selector findings, repository refs, restored-file manifests, hashes, and
     paths are intentionally ignored. Only fixed enums, validated timestamps,
     and labels from the local surface allowlist can cross this boundary.
+
+    ``sources`` is the Operations manifest's ``shell.sources`` and
+    ``surface_times`` the ``generated_at`` of surfaces it does not list; both
+    only date the data and may be absent.
     """
     if not isinstance(publication_state, dict):
         raise ValueError("Publication state must be a JSON object")
@@ -374,10 +435,11 @@ def project_publication_status(publication_state: object) -> dict:
     if mode == "degraded" and not fresh_labels:
         fresh_labels = affected_labels
 
-    generated_at, _ = _validated_public_timestamp(
+    generated_at, generated = _validated_public_timestamp(
         publication_state.get("generated_at")
     )
     degraded_candidates: list[tuple[datetime, str]] = []
+    failing_since: dict[str, str] = {}
     degraded_since = publication_state.get("degraded_since")
     if isinstance(degraded_since, dict):
         for surface, value in degraded_since.items():
@@ -386,6 +448,31 @@ def project_publication_status(publication_state: object) -> dict:
             public_value, parsed = _validated_public_timestamp(value)
             if public_value is not None and parsed is not None:
                 degraded_candidates.append((parsed, public_value))
+                failing_since[surface] = public_value
+
+    # What the data itself says, whatever the publisher's own clock reads: a
+    # queue or DNS refresh restamps generated_at without collecting core data.
+    source_times = _source_times(sources)
+    data_times = _surface_data_times(source_times, surface_times)
+    fallback_ids = set(_safe_surface_ids(publication_state.get("fallback_surfaces")))
+    core_times = [
+        (name, source_times[name])
+        for name in core_clock_sources()
+        if name in source_times
+    ]
+    # The first moment a core source passes its own stale limit.
+    core_stale_after = min(
+        (
+            stamp[1] + timedelta(minutes=source_stale_minutes(name))
+            for name, stamp in core_times
+        ),
+        default=None,
+    )
+    full_collection_failing = (
+        generated is not None
+        and core_stale_after is not None
+        and generated > core_stale_after
+    )
 
     status = "healthy"
     if mode == "blocked":
@@ -416,6 +503,24 @@ def project_publication_status(publication_state: object) -> dict:
         "surface_ids": affected_ids,
         "pending_surface_ids": pending_ids,
         "stale_minutes": surface_stale_minutes(MANIFEST_SOURCE_SURFACES),
+        "core_data_as_of": (
+            min(core_times, key=lambda item: item[1][1])[1][0] if core_times else None
+        ),
+        "core_stale_after": (
+            core_stale_after.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+            if core_stale_after is not None
+            else None
+        ),
+        "full_collection_failing": full_collection_failing,
+        "surfaces": {
+            surface: {
+                "label": PUBLICATION_SURFACE_LABELS[surface],
+                "data_as_of": data_times.get(surface),
+                "failing_since": failing_since.get(surface),
+                "last_known_good": surface in fallback_ids,
+            }
+            for surface in affected_ids
+        },
         "affected_surface_count": len(affected_labels),
         "fallback_surface_count": len(fallback_labels),
         "fresh_degraded_surface_count": len(fresh_labels),
@@ -427,6 +532,15 @@ def project_publication_status(publication_state: object) -> dict:
         if unavailable_labels
         else {}
     )
+
+
+def _optional_json(path: Path) -> dict:
+    """Read a JSON object that only annotates the status; absent or odd is empty."""
+    try:
+        payload = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
 
 
 def materialize_publication_status(
@@ -457,7 +571,15 @@ def materialize_publication_status(
             f"Publication-state build input escapes data/: {source}"
         ) from exc
 
-    payload = project_publication_status(json.loads(source.read_text()))
+    shell = _optional_json(site_data / OPERATIONS_MANIFEST_INPUT).get("shell")
+    payload = project_publication_status(
+        json.loads(source.read_text()),
+        sources=shell.get("sources") if isinstance(shell, dict) else None,
+        surface_times={
+            surface: _optional_json(source_data / relative).get("generated_at")
+            for surface, relative in SURFACE_DATA_FILES.items()
+        },
+    )
     output = site_data / PUBLICATION_STATUS_OUTPUT
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")

@@ -20,7 +20,7 @@ def test_publication_status_banner_is_global_accessible_and_cache_busted() -> No
     assert INDEX.index(banner) < INDEX.index('id="tab-projects"')
     assert 'aria-live="polite"' in INDEX
     assert 'aria-atomic="true"' in INDEX
-    assert "assets/js/publication-status.js?v=4" in INDEX
+    assert "assets/js/publication-status.js?v=5" in INDEX
 
 
 def test_publication_status_script_handles_every_nonhealthy_mode() -> None:
@@ -131,6 +131,91 @@ assert.equal(viewFor({
         check=False,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_old_core_data_outranks_a_fresh_publication_clock() -> None:
+    """Queue refreshes restamp generated_at; the banner follows the core data clock."""
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not available")
+    script = r"""
+const assert = require('assert');
+const fs = require('fs');
+const vm = require('vm');
+const source = fs.readFileSync(process.argv[1], 'utf8');
+const sandbox = {
+  window: {},
+  document: {readyState: 'loading', addEventListener: function () {}},
+  Date: Date,
+};
+vm.createContext(sandbox);
+vm.runInContext(source, sandbox, {filename: process.argv[1]});
+const banner = sandbox.window.PublicationStatusBanner;
+const now = Date.parse('2026-12-05T21:30:00Z');
+const healthy = {
+  schema_version: 1,
+  mode: 'current',
+  status: 'healthy',
+  generated_at: '2026-12-05T21:23:48Z',
+  degraded_since: null,
+  publication_blocked: false,
+  uses_fallback: false,
+  affected_surfaces: [],
+  affected_surface_count: 0,
+  fallback_surface_count: 0,
+  fresh_degraded_surface_count: 0,
+  core_data_as_of: '2026-12-05T20:00:00Z',
+  core_stale_after: '2026-12-05T23:00:00Z',
+  full_collection_failing: false,
+  surfaces: {},
+};
+assert.equal(banner.viewFor(healthy, now), null);
+assert.equal(banner.viewFor({
+  ...healthy, core_stale_after: '2026-12-05T21:29:00Z',
+}, now).title, 'Core CI data is out of date');
+const mixed = {
+  ...healthy,
+  mode: 'mixed',
+  status: 'degraded',
+  uses_fallback: true,
+  affected_surfaces: ['CI core health', 'Docker builds'],
+  core_data_as_of: '2026-12-04T16:59:11Z',
+  core_stale_after: '2026-12-04T19:59:11Z',
+  full_collection_failing: true,
+  surfaces: {
+    ci_core: {
+      label: 'CI core health',
+      data_as_of: '2026-12-04T17:05:46Z',
+      failing_since: '2026-12-04T23:22:01Z',
+      last_known_good: true,
+    },
+    docker_builds: {
+      label: 'Docker builds',
+      data_as_of: null,
+      failing_since: '2026-12-04T22:32:03Z',
+      last_known_good: false,
+    },
+  },
+};
+assert.equal(banner.viewFor(mixed, now).title, 'Core CI data is out of date');
+const details = banner.statusDetails(mixed).join(' ');
+assert.ok(details.includes('Core CI data as of: 2026-12-04T16:59:11Z.'));
+assert.ok(details.includes(
+  'Older data: CI core health (data as of 2026-12-04T17:05:46Z, failing since 2026-12-04T23:22:01Z).',
+));
+const recent = banner.viewFor({
+  ...mixed, full_collection_failing: false, core_stale_after: '2026-12-05T23:00:00Z',
+}, now);
+assert.equal(recent.title, 'Some dashboard areas show older or degraded data');
+"""
+    result = subprocess.run(
+        [node, "-e", script, str(ROOT / "docs" / "assets" / "js" / "publication-status.js")],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "recovered" not in SCRIPT
 
 
 def test_future_or_contradictory_healthy_status_fails_closed() -> None:
