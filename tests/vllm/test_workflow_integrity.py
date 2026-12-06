@@ -2355,7 +2355,6 @@ class TestHourlyMasterWorkflow:
         assert "steps.live-data-audit.outcome != 'success'" in enforce["if"]
         assert "steps.live-data-audit.outputs.exit_code != '0'" in enforce["if"]
         assert "inputs.dns_generation != ''" in enforce["if"]
-        assert "Live publication audit failed" in enforce["run"]
 
     def test_github_freshness_has_no_retired_ready_ticket_inputs(self):
         text = _load_workflow_text("hourly-master.yml")
@@ -2366,7 +2365,6 @@ class TestHourlyMasterWorkflow:
         """Code is tested in ci.yml; a data run only validates the collected data."""
         text = _load_workflow_text("hourly-master.yml")
         assert "not live_data" not in text
-        assert "pytest tests/ -m 'live_data'" in text
 
     def test_live_publication_audit_is_independent_and_captures_diagnostics(self):
         data = _load_workflow("hourly-master.yml")
@@ -2380,7 +2378,6 @@ class TestHourlyMasterWorkflow:
         assert "always()" in audit.get("if", "")
         assert "steps.publication-selector.outcome == 'success'" in audit.get("if", "")
         assert "python scripts/vllm/audit_dashboard_data.py --format json" in script
-        assert "pytest tests/ -m 'live_data'" in script
         assert "live-publication-audit.json" in script
         for output in ("exit_code", "summary", "findings", "output"):
             assert f'"{output}"' in script or f"{output}=" in script
@@ -2488,35 +2485,8 @@ class TestHourlyMasterWorkflow:
         assert "private-agent" not in artifact.read_text()
         assert len(artifact.read_bytes()) <= selector.SELECTION_DIAGNOSTICS_MAX_BYTES
 
-    def test_live_contract_failures_fall_back_only_their_collectible_surfaces(self, tmp_path):
-        """A failing workload_mapping contract must not refuse every other surface."""
-        steps = next(iter(_load_workflow("hourly-master.yml")["jobs"].values()))["steps"]
-        names = [step.get("name") for step in steps]
-        route = steps[names.index("Route candidate live snapshot contract failures")]
-        assert names.index("Route candidate live snapshot contract failures") < names.index("Select validated publication surfaces")
-        bin_dir = tmp_path / "bin"
-        bin_dir.mkdir()
-        (bin_dir / "pytest").write_text(
-            "#!/bin/sh\nprintf 'queue_workload\\ndocker_builds\\nci_core\\nqueue_workload\\n'"
-            " >> \"$LIVE_DATA_FAILED_SURFACES_FILE\"\n"
-            "echo 'FAILED tests/vllm/test_data_schemas.py::TestWorkloadMapping::test_x'\nexit 1\n"
-        )
-        (bin_dir / "pytest").chmod(0o755)
-        recorded = tmp_path / "recorded"
-        helpers = tmp_path / "helpers.sh"
-        helpers.write_text(
-            'surface_is_current() { [ "$1" != ci_core ]; }\n'
-            f"record_surface_failure() {{ echo \"$1|$2\" >> {recorded}; }}\n"
-        )
-        env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "RUNNER_TEMP": str(tmp_path),
-               "PUBLICATION_COLLECTOR_HELPERS": str(helpers)}
-        result = subprocess.run(["bash", "-e", "-c", route["run"]], env=env, cwd=tmp_path,
-                                capture_output=True, text=True, timeout=10, check=True)
-        assert recorded.read_text() == "queue_workload|Live snapshot contract\n"
-        assert "docker_builds live contract failure is left to the strict live audit" in result.stdout
-
     @staticmethod
-    def _run_ci_core_validation_step(tmp_path, final_errors):
+    def _run_ci_core_validation_step(tmp_path, final_errors, exit_code=1):
         steps = next(iter(_load_workflow("hourly-master.yml")["jobs"].values()))["steps"]
         validation = next(step for step in steps if step.get("id") == "ci-core-validation")
         bin_dir = tmp_path / "bin"
@@ -2524,7 +2494,7 @@ class TestHourlyMasterWorkflow:
         report = json.dumps({"final_errors": final_errors})
         (bin_dir / "python").write_text(
             f"#!/bin/sh\n[ \"$1\" = - ] || exec {sys.executable} \"$@\"\ncat > /dev/null\n"
-            f"echo '{report}' > \"$RUNNER_TEMP/ci-core-validation.json\"\nexit 1\n"
+            f"echo '{report}' > \"$RUNNER_TEMP/ci-core-validation.json\"\nexit {exit_code}\n"
         )
         (bin_dir / "python").chmod(0o755)
         recorded = tmp_path / "recorded"
@@ -2552,15 +2522,18 @@ class TestHourlyMasterWorkflow:
             "error matrix-health-hardware-count: mi300 matrix missing required groups: 37 vs ci_health 38\n"
         )
 
-    def test_current_ci_core_audit_tool_failure_stays_fatal(self, tmp_path):
-        """A crashed audit or missing report must fail the run, not hide as a fallback."""
+    def test_current_ci_core_inconclusive_audit_leaves_ci_core_to_the_selector(self, tmp_path):
+        """A crashed check or missing report proves nothing about the data.
+
+        Forcing ci_core here would pin it to last-known-good every run and
+        blank it at the fallback limit; the selector's own audit routes it.
+        """
         result, recorded = self._run_ci_core_validation_step(tmp_path, [{
-            "code": "ci-core-audit-report-unavailable",
-            "message": "Current CI core validation failed without a usable JSON error report",
-        }])
-        assert result.returncode == 1
-        assert "did not produce a usable report" in result.stdout
+            "code": "audit-check-crashed", "message": "audit_ci_core raised KeyError: 'amd'",
+        }], exit_code=3)
+        assert result.returncode == 0
         assert not recorded.exists()
+        assert "::warning title=Current CI core validation::" in result.stdout
 
     @pytest.mark.parametrize("exit_code", [0, 1])
     def test_current_ci_core_workflow_writes_safe_artifact_and_preserves_actual_exit(self, tmp_path, monkeypatch, exit_code):
@@ -2604,7 +2577,9 @@ class TestHourlyMasterWorkflow:
         validation = next(step for step in steps if step.get("id") == "ci-core-validation")
         inline = validation["run"].split("python - <<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
         monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
-        monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: subprocess.CompletedProcess(args[0], 1, "invalid json", "private-stderr"))
+        report = json.dumps({"errors": [{"severity": "error", "code": "matrix-health-build", "message": "mismatch"}],
+                             "degradations": [], "warnings": [], "metrics": {}})
+        monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: subprocess.CompletedProcess(args[0], 1, report, "private-stderr"))
         def cannot_write(*args, **kwargs):
             raise OSError("private-storage-details")
         monkeypatch.setattr(selector, "write_ci_core_diagnostics", cannot_write)
@@ -2617,7 +2592,7 @@ class TestHourlyMasterWorkflow:
         assert "private-stderr" not in captured.err
 
     @pytest.mark.parametrize("raw_report", ["invalid json", "null", "[]", "{}", '{"errors": []}'])
-    def test_current_ci_core_workflow_rejects_missing_or_malformed_report_even_with_zero_exit(self, tmp_path, monkeypatch, raw_report):
+    def test_current_ci_core_workflow_treats_missing_or_malformed_report_as_inconclusive(self, tmp_path, monkeypatch, raw_report):
         steps = next(iter(_load_workflow("hourly-master.yml")["jobs"].values()))["steps"]
         validation = next(step for step in steps if step.get("id") == "ci-core-validation")
         inline = validation["run"].split("python - <<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
@@ -2628,7 +2603,7 @@ class TestHourlyMasterWorkflow:
         monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: subprocess.CompletedProcess(args[0], 0, raw_report, "private-stderr"))
         with pytest.raises(SystemExit) as exited:
             exec(compile(inline, "hourly-ci-core-validation", "exec"), {})
-        assert exited.value.code == 1
+        assert exited.value.code == 3
         artifact = json.loads((tmp_path / "ci-core-validation.json").read_text())
         assert artifact["mode"] == "blocked"
         assert artifact["candidate_errors"][0]["code"] == "ci-core-audit-report-unavailable"
@@ -2689,7 +2664,6 @@ class TestHourlyMasterWorkflow:
         enforce = steps[names.index("Enforce publication validation results")]
         assert "steps.live-data-audit.outcome != 'success'" in enforce["if"]
         assert "steps.live-data-audit.outputs.exit_code != '0'" in enforce["if"]
-        assert "Live publication audit failed" in enforce["run"]
         assert names.index("Enforce publication validation results") < names.index(
             "Publish validated dashboard state"
         )
@@ -3362,9 +3336,6 @@ class TestHourlyMasterWorkflow:
             assert mirrored in hourly and mirrored in script, mirrored
         assert '--refresh-only-surface "$SURFACE"' in script
         assert "--allowance 0" in script
-        assert script.index("select_publication_surfaces.py") < script.index(
-            "pytest tests/ -m live_data"
-        )
         assert script.rstrip().endswith(
             "python scripts/vllm/check_dashboard_state_storage_budget.py"
         )

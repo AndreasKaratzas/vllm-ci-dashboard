@@ -63,6 +63,9 @@ from vllm.publication_surfaces import (  # noqa: E402
     PRE_VIEW_RETIREMENT_SURFACE_CONTRACT_VERSION,
     PRE_VIEW_RETIREMENT_SURFACE_SPECS,
     RETIRED_SURFACES,
+    GLOBAL_FINDING_CODES,
+    INCONCLUSIVE_EXIT_CODE,
+    INCONCLUSIVE_FINDING_CODES,
     SOURCE_SURFACES,
     SURFACE_CONTRACT_VERSION,
     SURFACE_SPECS,
@@ -70,7 +73,11 @@ from vllm.publication_surfaces import (  # noqa: E402
     UNAVAILABLE_SOURCE_REASON,
     declared_unavailable_codes,
     fallback_dependency_closure,
+    finding_owners,
     ignored_watcher_state_paths,
+    published_tolerated_findings,
+    tolerable_finding,
+    tolerated_finding_identity,
     unavailable_finding_surfaces,
 )
 from vllm.dashboard_storage_budget import group_max_bytes, writer_max_bytes  # noqa: E402
@@ -253,6 +260,49 @@ PRIVATE_ANALYTICS_CACHE_SAMPLE = (
 )
 PRIVATE_ANALYTICS_CACHE_BOUNDARY_MARKER = "PRIVATE-ANALYTICS-CACHE-BOUNDARY"
 PUBLICATION_STATE_RELATIVE = Path("data/vllm/ci/publication_state.json")
+# Rules that compare two upstream-derived views, or an upstream topology with
+# an expectation of it. Upstream changes break them without the data being
+# unsafe, so they publish fresh data flagged as degraded instead of failing.
+CROSS_VIEW_CONSISTENCY_CODES = frozenset({
+    "analytics-all-main-cohort-composition",
+    "analytics-retired-queue",
+    "definition-parity-identity-family-count",
+    "definition-parity-identity-family-coverage",
+    "matrix-health-hardware-count",
+    "operations-amd-latest-catalog-count",
+    "operations-amd-logical-group-nightly-counts",
+    "operations-amd-logical-group-nightly-missing",
+    "operations-main-ci-cohort",
+    "operations-nightly-retention",
+    "operations-reliability-cohort-composition",
+    "operations-retired-mi355b",
+    "queue-lifecycle-families",
+    "queue-lifecycle-queue-map",
+    "queue-retired-mi355b",
+    "shard-config-evidence-mismatch",
+})
+# Data checks in run order, with the surfaces a crash in each is charged to.
+# A check that spans surfaces is charged to none, which falls every surface back.
+DATA_CHECKS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("audit_publication_surface_files", ()),
+    ("audit_data_inventory", ()),
+    ("audit_publication_size", ()),
+    ("audit_bounded_publication_retention", ()),
+    ("audit_github_home_bundle", ("github_home",)),
+    ("audit_operations_v2", ()),
+    ("audit_operations_bundle", ()),
+    ("audit_home_pr_issue_data", ("github_home",)),
+    ("audit_ci_health", ("ci_core",)),
+    ("audit_root_test_results", ("ci_core",)),
+    ("audit_test_result_retention", ("ci_core",)),
+    ("audit_shard_bases", ("ci_core",)),
+    ("audit_analytics", ("ci_analytics",)),
+    ("audit_amd_matrix", ("ci_core",)),
+    ("audit_queue_data", ("queue",)),
+    ("audit_queue_lifecycle", ("queue_lifecycle",)),
+    ("audit_dns_failures", ("dns_health",)),
+    ("audit_docker_builds", ("docker_builds",)),
+)
 DECLARED_PUBLICATION_SURFACE_NAMES = frozenset(SURFACE_SPECS)
 PUBLICATION_SURFACE_REQUIRED_KEYS = {
     "data/vllm/ci/shard_base_catalog.json": {
@@ -905,30 +955,41 @@ class DashboardAudit:
         self._unavailable_codes: dict[str, frozenset[str]] = {}
 
     def run(self) -> AuditReport:
-        # Validate persisted fallback attestation even when no Operations source
-        # happens to be stale enough to consult it during source-age checks.
-        self.fallback_surfaces()
-        self.audit_publication_surface_files()
-        self.audit_data_inventory()
-        self.audit_publication_size()
-        self.audit_bounded_publication_retention()
-        self.audit_github_home_bundle()
-        self.audit_operations_v2()
-        self.audit_operations_bundle()
-        self.audit_home_pr_issue_data()
-        self.audit_ci_health()
-        self.audit_root_test_results()
-        self.audit_test_result_retention()
-        self.audit_shard_bases()
-        self.audit_analytics()
-        self.audit_amd_matrix()
-        self.audit_queue_data(validate_derived=True, require_current_scope=True)
-        self.audit_queue_lifecycle()
-        self.audit_dns_failures()
-        self.audit_docker_builds()
+        """Audit the generated data; one crashing check fails only its surfaces."""
+        try:
+            self.fallback_surfaces()
+        except Exception as exc:
+            self._fallback_surfaces_cache = frozenset()
+            self._unavailable_codes = {}
+            self.error(
+                "publication-state-invalid",
+                f"publication state cannot be read: {type(exc).__name__}",
+                self.rel(self.publication_state_path),
+            )
+        for name, surfaces in DATA_CHECKS:
+            if name == "audit_queue_data":
+                self.check(name, surfaces, validate_derived=True, require_current_scope=True)
+            else:
+                self.check(name, surfaces)
+        self.accept_unavailable_surfaces()
+        return self.report
+
+    def check(self, name: str, surfaces: tuple[str, ...], **kwargs: Any) -> None:
+        """Run one audit method, turning an exception into a finding on its surfaces."""
+        try:
+            getattr(self, name)(**kwargs)
+        except Exception as exc:
+            self.error(
+                "audit-check-crashed",
+                f"{name} raised {type(exc).__name__}: {str(exc)[:300]}",
+                context={"check": name, "surfaces": list(surfaces)},
+            )
+
+    def run_code_contract(self) -> AuditReport:
+        """Audit code, workflow and config contracts that no data run can change."""
+        self.audit_data_lineage()
         self.audit_frontend_contracts()
         self.audit_workflows()
-        self.accept_unavailable_surfaces()
         return self.report
 
     def unavailable_surfaces(self) -> frozenset[str]:
@@ -942,7 +1003,7 @@ class DashboardAudit:
         Those surfaces failed in both the candidate and last-known-good data
         and are published as explicitly unavailable, so the defects declared
         for them are degradations. An undeclared code on such a surface, and
-        every global, unattributed or byte-budget finding, still fails.
+        every unattributed, never-publishable or byte-budget finding, still fails.
         """
         self.fallback_surfaces()
         declared = self._unavailable_codes
@@ -1130,7 +1191,8 @@ class DashboardAudit:
         *,
         context: dict[str, Any] | None = None,
     ) -> None:
-        self.add("error", code, message, path, context=context)
+        severity = "degradation" if code in CROSS_VIEW_CONSISTENCY_CODES else "error"
+        self.add(severity, code, message, path, context=context)
 
     def warning(
         self,
@@ -2308,6 +2370,11 @@ class DashboardAudit:
                 if not self.load_jsonl(spec.relpath):
                     self.error("empty-jsonl", f"{spec.relpath} has no valid rows", spec.relpath)
 
+        self.report.metrics["data_inventory"] = inventory
+
+    def audit_data_lineage(self) -> None:
+        """Check that each data file's listed producers and consumers exist."""
+        for spec in DATA_SPECS:
             basename = Path(spec.relpath).name
             producer_mentions = False
             for producer in spec.producers:
@@ -2334,7 +2401,6 @@ class DashboardAudit:
                         f"{consumer} does not mention {basename}; frontend contract may be stale",
                         consumer,
                     )
-        self.report.metrics["data_inventory"] = inventory
 
     def audit_publication_size(self) -> None:
         """Keep the static publication below explicit per-file and total budgets."""
@@ -11097,6 +11163,25 @@ def run_audit(root: Path = ROOT) -> AuditReport:
     return DashboardAudit(root).run()
 
 
+def accept_published_tolerated(report: AuditReport, root: Path = ROOT) -> None:
+    """Downgrade the findings the selector already published as tolerated.
+
+    A later audit of that state, such as deploy-only recovery, then agrees
+    with the selection that published it.
+    """
+    try:
+        state = json.loads((root / PUBLICATION_STATE_RELATIVE).read_text())
+    except (OSError, ValueError):
+        return
+    accepted = published_tolerated_findings(state)
+    for finding in report.errors:
+        if (
+            tolerable_finding(finding)
+            and tolerated_finding_identity(finding.as_dict()) in accepted
+        ):
+            finding.severity = "degradation"
+
+
 def audit_dns_dependency_smoke() -> AuditReport:
     """Exercise isolated DNS validation without requiring a migrated dataset."""
     import tempfile
@@ -11174,6 +11259,16 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Validate raw current CI health, AMD matrix, and source parity before analytics",
     )
+    focused.add_argument(
+        "--code-contract",
+        action="store_true",
+        help="Validate only code, workflow and config contracts (no generated data)",
+    )
+    parser.add_argument(
+        "--publication-gate",
+        action="store_true",
+        help="Return nonzero only for findings that must never be published",
+    )
     parser.add_argument(
         "--dns-path",
         type=Path,
@@ -11219,8 +11314,10 @@ def main(argv: list[str] | None = None) -> int:
         report = audit.report
     elif args.queue_lifecycle_only:
         audit = DashboardAudit(ROOT)
-        audit.audit_queue_lifecycle(
-            args.queue_lifecycle_path,
+        audit.check(
+            "audit_queue_lifecycle",
+            ("queue_lifecycle",),
+            source_path=args.queue_lifecycle_path,
             require_current_scope=True,
         )
         report = audit.report
@@ -11236,15 +11333,24 @@ def main(argv: list[str] | None = None) -> int:
         report = audit.report
     elif args.ci_core_only:
         audit = DashboardAudit(ROOT, allow_publication_fallback=False)
-        audit.audit_ci_core()
+        audit.check("audit_ci_core", ("ci_core",))
         report = audit.report
+    elif args.code_contract:
+        report = DashboardAudit(ROOT).run_code_contract()
     else:
         report = run_audit(ROOT)
+        accept_published_tolerated(report, ROOT)
     if args.format == "json":
         print(json.dumps(report.as_dict(), indent=2, sort_keys=True, default=str))
     else:
         print(format_text(report))
 
+    if args.publication_gate:
+        return int(any(f.code in GLOBAL_FINDING_CODES for f in report.errors))
+    if report.errors and all(
+        f.code in INCONCLUSIVE_FINDING_CODES for f in report.errors
+    ):
+        return INCONCLUSIVE_EXIT_CODE
     if (
         report.errors
         or (args.strict_warnings and report.warnings)

@@ -18,7 +18,7 @@ Additional data collection scripts specific to the vLLM CI dashboard.
 | `build_queue_section.py` | Builds only the compact public Queue shard from queue-owned inputs | Every independent queue-monitor run |
 | `ci_main_failure_watcher.py` | Tracks confirmed `ci`/`main` AMD MI test-group incidents and retains bisect candidate bounds per strict group | Hourly after analytics collection |
 | `main_pulse.py` | Lists `ci` branch=main builds finished since its durable cursor and applies their AMD MI jobs through the main-failure watcher's transitions on top of the published watcher state; `export-overlay` hands its newer observations to the collection watcher | Every `queue-monitor.yml` trigger, admitted at most every ten minutes by its own ledger |
-| `audit_dashboard_data.py` | Cross-checks generated data, frontend assumptions, and deploy workflow ordering before publishing | Every two hours via `hourly-master.yml` + local debugging |
+| `audit_dashboard_data.py` | Cross-checks generated data before publishing; `--code-contract` checks frontend assets, data lineage and workflow ordering instead | Data: every `hourly-master.yml` run. Code contract: `ci.yml` |
 | `check_site_health.py` | Probes the deployed shell and bounded publication-status contract, emitting JSON and Markdown evidence | Hourly at :57 UTC-minute plus manual `health-check.yml` runs |
 | `plan_dns_publication_reconcile.py` | Decides whether a successful live DNS publish must wake the canonical publisher and verifies that queued work still has an unacknowledged DNS generation | After every successful `dns-health.yml` collection and before a DNS-targeted canonical run |
 | `plan_queue_publication_reconcile.py` | Wakes the canonical publisher only for an invalid status or an affected Queue surface, then verifies that the requested queue generation reached Pages; the workflow separately confirms its exact durable source ref | After validated queue publication or a fresh zero-request durable retry, and before a queue-targeted canonical run |
@@ -32,7 +32,7 @@ Additional data collection scripts specific to the vLLM CI dashboard.
 | `dashboard_state.py` | Fully validates/materializes bounded parentless snapshots, provides OID-only metadata validation for watchdogs, creates tested root commits, writes the public marker, rotates refs, and atomically repairs a single valid slot | Canonical collection, deploy-only recovery, watchdog checks, and state rollback |
 | `public_projection.py` | Creates the state-bound SHA-256 manifest for every canonical public file and verifies local or remote Git trees without reading large deployed blobs | Before and after every canonical or deploy-only Pages publication, plus the watchdog |
 | `verify_published_operations_bundle.py` | Verifies that every deployed Operations shard exists and matches the public manifest byte contract | After every canonical or manual Pages deployment |
-| `select_publication_surfaces.py` | Validates collected source transactions, restores failed generated surfaces from the durable dashboard-state baseline while comparing source files with the immutable candidate code, then rebuilds and re-audits the combined snapshot | Every canonical `hourly-master.yml` run before the live audit |
+| `select_publication_surfaces.py` | Validates collected source transactions, restores failed generated surfaces from the durable dashboard-state baseline while comparing source files with the immutable candidate code, then rebuilds and re-audits the combined snapshot and runs the live snapshot contracts (`--live-contracts`), routing each finding to its surface | Every canonical `hourly-master.yml` run |
 | `replay_published_state.sh` | Replays a queue or DNS refresh-only publication of the real `dashboard-state` with the checked-out code and zero Buildkite requests through every gate that run enforces before committing state | Every pull request via `pr-preview-validation.yml` |
 | `config_parity.py` | Compares AMD vs NVIDIA CI config (commands, test lists) | Part of `collect_ci.py` |
 | `pipelines.py` | Pipeline definitions (slug, name patterns, build filters) | Imported by other scripts |
@@ -236,7 +236,7 @@ raw operational inputs    --> build_operations_snapshot.py
                            --> operations_v2.json.gz (private bounded build input)
                            --> operations_v2_manifest.json + operations_v2/*.json
                            --> docs/assets/js/ops-v2.js
-audit_dashboard_data.py   --> validates data/ + docs/assets/js + workflows
+audit_dashboard_data.py   --> validates data/ (docs/assets/js + workflows with --code-contract)
 dashboard_state.py        --> dashboard-state (current parentless snapshot)
                            --> dashboard-state-previous (one rollback snapshot)
 deployed Pages + publication_status.json

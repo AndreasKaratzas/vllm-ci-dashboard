@@ -39,17 +39,27 @@ operational data are published by the scheduled/dispatch
 - [Dashboard Audit](dashboards/dashboard-audit.md) — source-of-truth map and hidden-bug checklist
 - [Dashboard Cleanup](dashboards/dashboard-cleanup.md) — removal inventory
 
-## If publication is blocked
+## If publication is degraded or blocked
 
-The site keeps serving its last published state while a run fails, so nothing
-needs to be rolled back. To find and clear the block:
+A problem in one data surface does not stop a run. The selector sends that
+surface back to its last-known-good data (or publishes it as unavailable if
+that fails too) and publishes the rest. A finding that cannot show the data
+is bad (a crashed audit check, a failed live contract, or one no surface owns)
+never blanks a surface: it sends its surfaces back for one run and is then
+published fresh with a flag. The run is
+green and `data/vllm/ci/publication_state.json` lists the degraded surfaces
+and the findings behind them. A run only refuses to publish when the final
+snapshot would break the private-data boundary or cannot be parsed or
+assembled, and the site then keeps serving its last published state.
 
-1. Open the newest failed **Data Collection** run
+1. For a degraded surface, read `candidate_errors` and `final_degradations` in
+   the `publication-selection-diagnostics` artifact of the newest **Data
+   Collection** run. For a refused run, open the newest failed one
    (`gh run list --workflow hourly-master.yml --status failure --limit 5`) and
-   read the first failed step. The usual ones are `Select validated publication
-   surfaces`, `Live publication audit` (its findings are in the
+   read the first failed step: `Select validated publication surfaces`, or
+   `Enforce publication validation results` (its findings are in the
    `live-publication-audit` artifact and in the open `Hourly validation failure`
-   issue) and `Enforce publication validation results`.
+   issue).
 2. The source test suite is not part of that run. It gates code in **CI**
    (`ci.yml`) only, so a red data run is a data, upstream or platform problem,
    and a red CI run never stops publication.

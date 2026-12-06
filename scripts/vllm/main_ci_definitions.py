@@ -68,8 +68,14 @@ def load_snapshot(commit: str | None = None) -> MainCISnapshot:
             if path != CI_CONFIG and not (path.startswith(TEST_AREAS) and path.endswith(".yaml")):
                 continue
             handle = archive.extractfile(member)
-            if handle is not None:
+            if handle is None:
+                continue
+            try:
                 files[path] = yaml.safe_load(handle.read().decode("utf-8"))
+            except (yaml.YAMLError, UnicodeDecodeError):
+                if path == CI_CONFIG:
+                    raise
+                files[path] = None
     snapshot = MainCISnapshot(sha, files, datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
     validate_snapshot(snapshot)
     return snapshot
@@ -85,30 +91,33 @@ def validate_snapshot(snapshot: MainCISnapshot) -> None:
         raise ValueError("main CI snapshot has no test-area definitions")
 
 
-def source_steps(
-    snapshot: MainCISnapshot, *, require_keys: bool = True
-) -> list[dict[str, Any]]:
-    """Read declarations; historical execution joins can use exact source positions."""
+def _read_source_steps(
+    snapshot: MainCISnapshot, require_keys: bool
+) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
     validate_snapshot(snapshot)
     rows = []
+    skipped = []
     identities = set()
     for path, document in sorted(snapshot.files.items()):
         if not (path.startswith(TEST_AREAS) and path.endswith(".yaml")):
             continue
         if not isinstance(document, dict) or not isinstance(document.get("steps", []), list):
-            raise ValueError(f"main CI definition file is malformed: {path}")
+            skipped.append({"definition": path, "reason": "malformed definition file"})
+            continue
         for index, step in enumerate(document.get("steps", [])):
+            position = f"{path}#yaml-index:{index}"
             if not isinstance(step, dict):
-                raise ValueError(f"main CI definition step is malformed: {path}#{index}")
+                skipped.append({"definition": position, "reason": "malformed step"})
+                continue
             key = step.get("key", "")
             keyless = "key" not in step
             if not (keyless and not require_keys) and (not isinstance(key, str) or not key.strip()):
-                raise ValueError(
-                    f"main CI definition requires an explicit stable key: {path}#{index}"
-                )
-            identity = f"{path}#yaml-index:{index}" if keyless else f"{path}#{key}"
+                skipped.append({"definition": position, "reason": "no explicit stable key"})
+                continue
+            identity = position if keyless else f"{path}#{key}"
             if identity in identities:
-                raise ValueError(f"duplicate main CI definition: {identity}")
+                skipped.append({"definition": position, "reason": f"duplicate of {identity}"})
+                continue
             identities.add(identity)
             rows.append(
                 {
@@ -120,7 +129,45 @@ def source_steps(
                     "yaml_index": index,
                 }
             )
-    return rows
+    if not rows:
+        raise ValueError("main CI snapshot has no usable test-area definitions")
+    return rows, skipped
+
+
+def source_steps(
+    snapshot: MainCISnapshot, *, require_keys: bool = True
+) -> list[dict[str, Any]]:
+    """Read declarations; historical execution joins can use exact source positions.
+
+    A step that cannot be read is skipped, see ``skipped_definitions``.
+    """
+    return _read_source_steps(snapshot, require_keys)[0]
+
+
+def _amd_mirror_problem(step: dict[str, Any]) -> str:
+    """Why a step's inline AMD mirror cannot be expanded, or an empty string."""
+    mirror = step.get("mirror")
+    amd = mirror.get("amd") if isinstance(mirror, dict) else None
+    if not isinstance(amd, dict) or not amd:
+        return ""
+    if "key" in amd and (not isinstance(amd["key"], str) or not amd["key"].strip()):
+        return "AMD mirror has no nonempty string key"
+    route = {**{key: value for key, value in step.items() if key != "mirror"}, **amd}
+    if not is_amd_definition(route) and not is_cpu_only_definition(route):
+        return "AMD mirror has no AMD execution route"
+    return ""
+
+
+def skipped_definitions(
+    snapshot: MainCISnapshot, *, require_keys: bool = True
+) -> list[dict[str, str]]:
+    """Upstream steps the parser left out, each with the reason."""
+    rows, skipped = _read_source_steps(snapshot, require_keys)
+    return skipped + [
+        {"definition": step["definition_id"], "reason": problem}
+        for step in rows
+        if (problem := _amd_mirror_problem(step))
+    ]
 
 
 def is_cpu_only_definition(step: dict[str, Any]) -> bool:
@@ -160,6 +207,8 @@ def amd_source_steps(
     """Expand exact MI GPU routes; CPU declarations are opt-in for proof joins."""
     routes = []
     for step in source_steps(snapshot, require_keys=require_keys):
+        if _amd_mirror_problem(step):
+            continue
         mirror = step.get("mirror")
         amd = mirror.get("amd") if isinstance(mirror, dict) else None
         if isinstance(amd, dict) and amd:
@@ -172,20 +221,15 @@ def amd_source_steps(
                 "source_kind": "inline_mirror",
             }
             if "key" in amd:
-                mirror_key = amd["key"]
-                if not isinstance(mirror_key, str) or not mirror_key.strip():
-                    raise ValueError(f"AMD mirror requires a nonempty string key: {step['definition_id']}")
+                route["key"] = amd["key"]
             else:
-                mirror_key = f"amd-{step['key']}" if step["key"] else ""
-            route["key"] = mirror_key
+                route["key"] = f"amd-{step['key']}" if step["key"] else ""
             if "commands" in amd:
                 route.pop("command", None)
             elif "command" in amd:
                 route.pop("commands", None)
             if not is_amd_definition(route):
-                if is_cpu_only_definition(route):
-                    continue
-                raise ValueError(f"AMD mirror has no AMD execution route: {step['definition_id']}")
+                continue
             route["agent_pool"] = str(route.get("device") or route.get("agent_pool") or "")
             if include_cpu or not is_cpu_only_definition(route):
                 routes.append(route)

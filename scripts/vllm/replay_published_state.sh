@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
 # Replay one hourly refresh-only publication (queue or dns_health) of the real
 # dashboard state with this checkout's code and no Buildkite access. Fails when
-# the code would leave the currently published state unpublishable.
+# the code would refuse the currently published state, or would publish it with
+# a surface newly on last-known-good or unavailable, a crashed audit check, a
+# failed live contract or another tolerated finding that state does not carry.
 set -euo pipefail
 
 SURFACE="$1"
 CODE_SHA=$(git rev-parse --verify 'HEAD^{commit}')
 WORK=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/published-state-replay.XXXXXX")
-export PYTHONPATH="$PWD/scripts" CI=1 MAX_DATA_AGE_HOURS=36
+# The replay judges code, not the age of the published state.
+export PYTHONPATH="$PWD/scripts" CI=1 MAX_DATA_AGE_HOURS=87600
 unset BUILDKITE_TOKEN BUILDKITE_API_TOKEN
 python scripts/vllm/buildkite_request_guard.py initialize \
   --file "$WORK/buildkite-guard.json" --attempt-id published-state-replay --allowance 0
@@ -24,6 +27,7 @@ STATE_SHA=$(git rev-parse --verify "${REPLAY_STATE_REF:-origin/dashboard-state}^
 echo "Replaying $SURFACE refresh of state $STATE_SHA with code $CODE_SHA."
 
 GIT_NO_LAZY_FETCH=1 python scripts/vllm/dashboard_state.py materialize --ref "$STATE_SHA"
+cp data/vllm/ci/publication_state.json "$WORK/baseline-state.json"
 rm -rf -- dashboards README.md
 git restore --source="$CODE_SHA" --worktree -- dashboards README.md
 if [ ! -f data/vllm/ci/docker_builds.json ]; then
@@ -54,7 +58,52 @@ esac
 GITHUB_OUTPUT="$WORK/selector.out" python scripts/vllm/select_publication_surfaces.py \
   --baseline-ref "$STATE_SHA" \
   --candidate-code-ref "$CODE_SHA" \
+  --live-contracts \
   --refresh-only-surface "$SURFACE"
+cat "$WORK/selector.out"
+python - "$WORK/baseline-state.json" data/vllm/ci/publication_state.json <<'PY'
+import json
+import sys
+
+from vllm.publication_surfaces import (
+    INCONCLUSIVE_FINDING_CODES,
+    LIVE_SAFETY_FINDING_CODE,
+    tolerated_finding_identity,
+)
+
+baseline, replayed = (json.load(open(path)) for path in sys.argv[1:3])
+CODES = INCONCLUSIVE_FINDING_CODES | {LIVE_SAFETY_FINDING_CODE}
+
+
+def code_findings(state):
+    return {
+        tolerated_finding_identity(row)
+        for field in ("candidate_errors", "candidate_degradations", "final_degradations")
+        for row in state.get(field) or []
+        if row.get("code") in CODES or (row.get("context") or {}).get("tolerated")
+    }
+
+
+def unavailable(state):
+    # A surface that only aged out is the clock, not the code under test.
+    return {
+        surface
+        for surface, declaration in (state.get("unavailable_reasons") or {}).items()
+        if declaration.get("reason") != "last-known-good-expired"
+    }
+
+
+regressions = {
+    "surfaces newly on last-known-good": set(replayed.get("fallback_surfaces") or [])
+    - set(baseline.get("fallback_surfaces") or []),
+    "surfaces newly unavailable": unavailable(replayed) - unavailable(baseline),
+    "new code-side findings": code_findings(replayed) - code_findings(baseline),
+}
+for label, items in regressions.items():
+    if items:
+        print(f"::error::replay degrades the published state; {label}: {sorted(items)}")
+sys.exit(int(any(regressions.values())))
+PY
 python - <<'PY'
 from pathlib import Path
 from vllm.publication_surfaces import PRE_VIEW_RETIREMENT_SURFACE_SPECS, RETIRED_SURFACES, RETIRED_RUNTIME_PARITY_PATHS, RETIRED_PARITY_OVERRIDE_PATHS, RETIRED_TICKETING_PATHS
@@ -96,8 +145,7 @@ python scripts/vllm/dashboard_state.py prepare \
   --generated-at "$(sed -n 's/^generated_at=//p' "$WORK/selector.out")" \
   "${SOURCE_REFS[@]}"
 
-python scripts/vllm/audit_dashboard_data.py
-pytest tests/ -m live_data --tb=short
+python scripts/vllm/audit_dashboard_data.py --publication-gate
 
 python scripts/build_site.py --cache-bust-index
 python scripts/vllm/public_projection.py create \
