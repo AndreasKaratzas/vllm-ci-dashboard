@@ -24,8 +24,8 @@ STATE_SHA=$(git rev-parse --verify "${REPLAY_STATE_REF:-origin/dashboard-state}^
 echo "Replaying $SURFACE refresh of state $STATE_SHA with code $CODE_SHA."
 
 GIT_NO_LAZY_FETCH=1 python scripts/vllm/dashboard_state.py materialize --ref "$STATE_SHA"
-git restore --source="$CODE_SHA" --worktree -- \
-  dashboards/dashboard-audit.md dashboards/dashboard-cleanup.md
+rm -rf -- dashboards README.md
+git restore --source="$CODE_SHA" --worktree -- dashboards README.md
 if [ ! -f data/vllm/ci/docker_builds.json ]; then
   git restore --source="$CODE_SHA" --worktree -- data/vllm/ci/docker_builds.json
 fi
@@ -98,9 +98,6 @@ python scripts/vllm/dashboard_state.py prepare \
 
 python scripts/vllm/audit_dashboard_data.py
 pytest tests/ -m live_data --tb=short
-env -u BUILDKITE_REQUEST_GUARD_FILE -u BUILDKITE_REQUEST_GUARD_ATTEMPT_ID \
-  -u BUILDKITE_REQUEST_GUARD_ALLOWANCE \
-  pytest tests/ -m 'not live_data' -n auto -q --tb=short -o faulthandler_timeout=60
 
 python scripts/build_site.py --cache-bust-index
 python scripts/vllm/public_projection.py create \

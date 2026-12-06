@@ -525,15 +525,13 @@ async function closeHourlyIncident({
   validationSource,
   validationCodeSha,
   validationStateSha,
-  validationCiUrl = '',
   validationEvidence = null,
   validationCoreGeneratedAt = '',
 }) {
   const allowedValidationSources = new Set([
     'targeted-dns',
     'targeted-queue',
-    'hourly-tests',
-    'separate-ci',
+    'full-publication',
     'site-health',
   ]);
   if (!allowedValidationSources.has(validationSource)) {
@@ -713,8 +711,7 @@ async function closeHourlyIncident({
   }
 
   const requiredRecoveryRuns = targetedDnsRecovery || targetedQueueRecovery ? 1 : 2;
-  const fullPublication = validationSource === 'hourly-tests' ||
-    validationSource === 'separate-ci';
+  const fullPublication = validationSource === 'full-publication';
   const coreGeneratedAt = fullPublication &&
     CORE_GENERATED_AT_PATTERN.test(validationCoreGeneratedAt || '')
     ? validationCoreGeneratedAt
@@ -828,14 +825,12 @@ async function closeHourlyIncident({
     : validationSource === 'targeted-queue'
       ? `The targeted queue generation was validated in exact canonical state ` +
         `\`${validationStateSha}\` for code \`${validationCodeSha}\`.`
-      : validationSource === 'separate-ci'
-        ? `Separate CI validated code SHA \`${validationCodeSha}\`` +
-          (validationCiUrl ? ` ([run](${validationCiUrl})).` : '.')
-        : validationSource === 'site-health'
-          ? `The independent Site Health 2-of-3 quorum verified exact state ` +
-            `\`${validationStateSha}\` and code \`${validationCodeSha}\` as a ` +
-            'healthy, current, zero-fallback publication.'
-        : `This publication's deterministic suite validated \`${validationCodeSha}\`.`;
+      : validationSource === 'site-health'
+        ? `The independent Site Health 2-of-3 quorum verified exact state ` +
+          `\`${validationStateSha}\` and code \`${validationCodeSha}\` as a ` +
+          'healthy, current, zero-fallback publication.'
+        : `A healthy full publication reached exact canonical state ` +
+          `\`${validationStateSha}\` for code \`${validationCodeSha}\`.`;
   const recoverySummary = siteHealthRecovery
     ? 'One eligible healthy full publication was independently confirmed by ' +
       'Site Health against its pending state or core-data and code identity.'

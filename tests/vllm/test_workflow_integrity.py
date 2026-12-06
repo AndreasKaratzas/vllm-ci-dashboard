@@ -381,7 +381,7 @@ class TestWorkflowYAML:
                         f"{workflow.name}:{job_name}: github-script must use github.rest"
                     )
 
-        assert observed == 13
+        assert observed == 12
 
     def test_dependency_contracts_are_exact_and_covered_by_lock(self):
         constraint_lines = [
@@ -860,7 +860,6 @@ class TestHourlyMasterWorkflow:
         assert names.index(validate["name"]) < names.index("Capture immutable main code")
         assert set(validate["env"]) == {
             "RAW_CI_DAYS",
-            "RAW_SKIP_TESTS",
             "RAW_RESET_PERF_EVAL",
             "RAW_DNS_GENERATION",
             "RAW_QUEUE_GENERATION",
@@ -874,7 +873,6 @@ class TestHourlyMasterWorkflow:
             r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z',
             'unavailable=True',
             'HOURLY_CI_DAYS',
-            'HOURLY_SKIP_TESTS',
             'HOURLY_RESET_PERF_EVAL',
             'HOURLY_DNS_GENERATION_INPUT',
             'HOURLY_QUEUE_GENERATION_INPUT',
@@ -1196,7 +1194,6 @@ class TestHourlyMasterWorkflow:
                 assert "inputs.queue_generation == ''" in step.get("if", "")
         for required in (
             "Live publication audit",
-            "Run test suite",
             "Enforce publication validation results",
             "Assemble site",
             "Verify exact local public projection",
@@ -1261,19 +1258,14 @@ class TestHourlyMasterWorkflow:
         workflow = _load_workflow("hourly-master.yml")
         steps = workflow["jobs"]["collect-and-deploy"]["steps"]
         by_name = {step.get("name"): step for step in steps}
-        recovery = by_name["Establish publication recovery validation"]
         close = by_name["Close issue after healthy publication"]
         create = by_name["Create hourly validation incident"]
-        recovery_script = recovery["with"]["script"]
         close_script = close["with"]["script"]
         create_script = create["with"]["script"]
         helper_script = _hourly_incident_helper_text()
 
-        assert "steps.queue-target-confirmation.outcome == 'success'" in recovery[
-            "if"
-        ]
-        assert "targeted-queue-tests-not-successful" in recovery_script
-        assert "setValidation(true, 'targeted-queue'" in recovery_script
+        assert "steps.queue-target-confirmation.outcome == 'success'" in close["if"]
+        assert "'targeted-queue'" in close["env"]["HOURLY_RECOVERY_VALIDATION_SOURCE"]
         assert "closeHourlyIncident" in close_script
         assert "HOURLY_RECOVERY_STATE_SHA" in close["env"]
         assert "const targetedQueueRecovery = validationSource === 'targeted-queue'" in (
@@ -2218,7 +2210,7 @@ class TestHourlyMasterWorkflow:
         assert 'GENERATED_AT="$PUBLICATION_GENERATED_AT"' in script
         assert "GENERATED_AT=$(date" not in script
 
-    def test_selection_precedes_side_effects_render_and_tests(self):
+    def test_selection_precedes_side_effects_and_render(self):
         data = _load_workflow("hourly-master.yml")
         steps = next(iter(data["jobs"].values())).get("steps", [])
         names = [step.get("name") for step in steps]
@@ -2237,15 +2229,12 @@ class TestHourlyMasterWorkflow:
             assert "degraded_surfaces" in condition
             for surface in surfaces:
                 assert f",{surface}," in condition
-        assert selector < names.index("Render dashboards after publication selection")
+        assert selector < names.index("Render site data after publication selection")
         assert names.index(
             "Rebuild v2 operations snapshot with selected watcher state"
         ) < live_audit
-        assert names.index("Render dashboards after publication selection") < names.index(
+        assert names.index("Render site data after publication selection") < names.index(
             "Live publication audit"
-        )
-        assert names.index("Live publication audit") < names.index(
-            "Run test suite"
         )
 
     def test_targeted_dns_reconciliation_has_no_buildkite_or_issue_side_effects(
@@ -2333,11 +2322,7 @@ class TestHourlyMasterWorkflow:
         ]
         assert "candidate < target" in validate["run"]
 
-        run_tests = steps[names.index("Run test suite")]
         health = steps[names.index("Health check")]
-        assert "inputs.dns_generation != ''" in run_tests.get("if", "")
-        assert "github.event.inputs.skip_tests != 'true'" in run_tests.get("if", "")
-        assert dns_absent not in run_tests.get("if", "")
         assert dns_absent in health.get("if", "")
         clock = steps[names.index("Advance canonical collector clock")]
         assert clock.get("if") == (
@@ -2345,13 +2330,9 @@ class TestHourlyMasterWorkflow:
             "inputs.queue_generation == '' && "
             "steps.request-attempt.outputs.request_mode == 'reserved'"
         )
-        recovery = steps[names.index("Establish publication recovery validation")]
         close = steps[names.index("Close issue after healthy publication")]
-        assert "steps.dns-target-confirmation.outcome == 'success'" in recovery["if"]
-        assert "HOURLY_DNS_GENERATION_INPUT" in recovery["with"]["script"]
-        assert "targeted-dns-tests-not-successful" in recovery["with"]["script"]
-        assert "setValidation(true, 'targeted-dns'" in recovery["with"]["script"]
-        assert "inputs.dns_generation == ''" not in close["if"]
+        assert "steps.dns-target-confirmation.outcome == 'success'" in close["if"]
+        assert "'targeted-dns'" in close["env"]["HOURLY_RECOVERY_VALIDATION_SOURCE"]
         helper_script = _hourly_incident_helper_text()
         assert "targetedDnsRecovery || targetedQueueRecovery ? 1 : 2" in helper_script
         assert "isStrictLegacyDnsOnly" in helper_script
@@ -2369,27 +2350,22 @@ class TestHourlyMasterWorkflow:
         by_name = {step.get("name"): step for step in steps}
 
         audit = by_name["Live publication audit"]
-        run_tests = by_name["Run test suite"]
         enforce = by_name["Enforce publication validation results"]
         assert "inputs.dns_generation == ''" not in audit.get("if", "")
-        assert "inputs.dns_generation != ''" in run_tests.get("if", "")
-        assert "github.event.inputs.skip_tests != 'true'" in run_tests.get("if", "")
         assert "steps.live-data-audit.outcome != 'success'" in enforce["if"]
         assert "steps.live-data-audit.outputs.exit_code != '0'" in enforce["if"]
         assert "inputs.dns_generation != ''" in enforce["if"]
-        assert "steps.run-tests.outputs.exit_code != '0'" in enforce["if"]
         assert "Live publication audit failed" in enforce["run"]
-        assert '[ -n "$HOURLY_DNS_GENERATION_INPUT" ]' in enforce["run"]
-        assert "Deterministic dashboard tests failed" in enforce["run"]
 
     def test_github_freshness_has_no_retired_ready_ticket_inputs(self):
         text = _load_workflow_text("hourly-master.yml")
         assert "ready_tickets" not in text
         assert "test_builds" not in text
 
-    def test_runs_pytest(self):
+    def test_source_suite_never_gates_publication(self):
+        """Code is tested in ci.yml; a data run only validates the collected data."""
         text = _load_workflow_text("hourly-master.yml")
-        assert "pytest tests/ -m 'not live_data'" in text
+        assert "not live_data" not in text
         assert "pytest tests/ -m 'live_data'" in text
 
     def test_live_publication_audit_is_independent_and_captures_diagnostics(self):
@@ -2403,7 +2379,6 @@ class TestHourlyMasterWorkflow:
         assert audit.get("continue-on-error") is True
         assert "always()" in audit.get("if", "")
         assert "steps.publication-selector.outcome == 'success'" in audit.get("if", "")
-        assert "skip_tests" not in audit.get("if", "")
         assert "python scripts/vllm/audit_dashboard_data.py --format json" in script
         assert "pytest tests/ -m 'live_data'" in script
         assert "live-publication-audit.json" in script
@@ -2712,11 +2687,9 @@ class TestHourlyMasterWorkflow:
         steps = next(iter(data["jobs"].values())).get("steps", [])
         names = [step.get("name") for step in steps]
         enforce = steps[names.index("Enforce publication validation results")]
-        assert "steps.run-tests.outputs.exit_code != '0'" in enforce["if"]
         assert "steps.live-data-audit.outcome != 'success'" in enforce["if"]
         assert "steps.live-data-audit.outputs.exit_code != '0'" in enforce["if"]
         assert "Live publication audit failed" in enforce["run"]
-        assert "Deterministic dashboard tests failed" in enforce["run"]
         assert names.index("Enforce publication validation results") < names.index(
             "Publish validated dashboard state"
         )
@@ -2739,18 +2712,13 @@ class TestHourlyMasterWorkflow:
         )
         condition = close.get("if", "")
         assert "success()" in condition
-        assert "steps.publication-recovery-validation.outcome == 'success'" in condition
-        assert (
-            "steps.publication-recovery-validation.outputs.eligible == 'true'"
-            in condition
-        )
+        assert "steps.pages-deploy.outcome == 'success'" in condition
+        assert "steps.final-deploy-validation.outcome == 'success'" in condition
+        assert "steps.publication-commit.outputs.state_sha != ''" in condition
         assert "steps.live-data-audit.outcome == 'success'" in condition
         assert "steps.live-data-audit.outputs.exit_code == '0'" in condition
         assert "steps.publication-selector.outcome == 'success'" in condition
         assert "steps.publication-selector.outputs.degraded == 'false'" in condition
-        # Expedited publications can use a separately green code SHA, so test
-        # execution is resolved by the validation step instead of this guard.
-        assert "steps.run-tests" not in condition
         assert "always()" not in condition
         helper_script = _hourly_incident_helper_text()
         assert "closeHourlyIncident" in close["with"]["script"]
@@ -2770,65 +2738,6 @@ class TestHourlyMasterWorkflow:
         assert "hasExactMarker" in helper_script
         assert "if (currentIssue.state === 'closed')" in helper_script
         assert "retireOwnerLabel" in helper_script
-
-    def test_expedited_recovery_requires_green_code_ancestor_and_bot_data_gap(self):
-        data = _load_workflow("hourly-master.yml")
-        steps = next(iter(data["jobs"].values())).get("steps", [])
-        names = [step.get("name") for step in steps]
-        validation = steps[names.index("Establish publication recovery validation")]
-        close = steps[names.index("Close issue after healthy publication")]
-
-        assert validation.get("id") == "publication-recovery-validation"
-        assert names.index("Establish publication recovery validation") < names.index(
-            "Close issue after healthy publication"
-        )
-        condition = validation.get("if", "")
-        assert "success()" in condition
-        assert "steps.publication-selector.outputs.degraded == 'false'" in condition
-        assert "steps.live-data-audit.outputs.exit_code == '0'" in condition
-        assert "steps.pages-deploy.outcome == 'success'" in condition
-        assert "steps.final-deploy-validation.outcome == 'success'" in condition
-        env = validation.get("env", {})
-        assert "steps.publication-commit.outputs.published_sha" in env[
-            "HOURLY_PUBLICATION_SHA"
-        ]
-        assert "steps.publication-commit.outputs.local_test_gap_safe" in env[
-            "HOURLY_LOCAL_TEST_GAP_SAFE"
-        ]
-        assert "steps.run-tests.outcome" in env["HOURLY_TEST_OUTCOME"]
-        assert "HOURLY_TESTS_SKIPPED" not in env
-
-        script = validation["with"]["script"]
-        assert "const localTestsPassed" in script
-        assert "testOutcome === 'success' && testExitCode === '0'" in script
-        assert "if (localTestsPassed && localTestGapSafe)" in script
-        assert "setValidation(true, 'hourly-tests', publicationSha" in script
-        assert "testsIntentionallySkipped" in script
-        assert "process.env.HOURLY_SKIP_TESTS" in script
-        assert "const needsSeparateCi" in script
-        assert "localTestsPassed && !localTestGapSafe" in script
-        assert "github.rest.actions.listWorkflowRuns" in script
-        assert "workflow_id: 'ci.yml'" in script
-        assert "branch: 'main'" in script
-        assert "event: 'push'" in script
-        assert "run.conclusion === 'success'" in script
-        assert "github.rest.repos.compareCommitsWithBasehead" in script
-        assert "`${codeSha}...${publicationSha}`" in script
-        assert "comparison.data.behind_by === 0" in script
-        assert "comparisonIsComplete" in script
-        assert "commits.every(isGeneratedPublicationCommit)" in script
-        assert "/^auto: update data(?:\\s|$)/" in script
-        assert "github-actions[bot]" in script
-        assert "setValidation(true, 'separate-ci', codeSha" in script
-        assert "setValidation(false, 'no-green-code-ancestor')" in script
-
-        close_env = close.get("env", {})
-        assert "publication-recovery-validation.outputs.source" in close_env[
-            "HOURLY_RECOVERY_VALIDATION_SOURCE"
-        ]
-        assert "publication-recovery-validation.outputs.code_sha" in close_env[
-            "HOURLY_RECOVERY_CODE_SHA"
-        ]
 
     def test_failure_issues_keep_fingerprints_inside_one_current_incident(self):
         data = _load_workflow("hourly-master.yml")
@@ -2872,8 +2781,6 @@ class TestHourlyMasterWorkflow:
         assert "priorJobStatus === 'failure'" in script
         assert "liveAuditFindings" in script
         assert "Live publication audit findings" in script
-        assert "Failing deterministic tests" in script
-        assert "deterministic:${node}" in script
         assert "const publicationConditionSignals" in script
         assert "publicationConditionSignals.length" in script
         assert "context.reason_class" in script
@@ -3144,14 +3051,12 @@ class TestHourlyMasterWorkflow:
         assert "state: 'closed'" in helper_script
         assert "The active hourly publication incident was absent" in helper_script
         assert "distinct eligible healthy publication states" in helper_script
-        assert "validationSource === 'separate-ci'" in helper_script
         close_update = helper_script.index("await writeIssue('update', closePayload)")
         close_comment = helper_script.index("await writeIssue('createComment', {")
         assert close_update < close_comment
         assert "retrying once" in helper_script
         assert "readback.data.state !== 'closed'" in helper_script
         assert "could not add" in helper_script
-        assert "Separate CI validated code SHA" in helper_script
         closed_recovered = (
             "if (currentIssue.state === 'closed' && "
             "hasExactMarker(currentBody, RECOVERED_MARKER))"
@@ -3182,7 +3087,7 @@ class TestHourlyMasterWorkflow:
         publish_script = publish.get("run", "")
         assert names.index("Prepare bounded dashboard state candidate") < names.index(
             "Live publication audit"
-        ) < names.index("Run test suite") < names.index(
+        ) < names.index(
             "Enforce publication validation results"
         ) < names.index("Assemble site") < names.index(
             "Create validated dashboard state candidate"
@@ -3203,7 +3108,6 @@ class TestHourlyMasterWorkflow:
         assert '--previous-sha "$DASHBOARD_PREVIOUS_STATE_SHA"' in publish_script
         assert "--remote origin" in publish_script
         assert 'echo "published_sha=$PUBLICATION_CODE_SHA"' in publish_script
-        assert 'echo "local_test_gap_safe=true"' in publish_script
 
         text = _load_workflow_text("hourly-master.yml")
         assert "git pull --rebase origin main" not in text
@@ -3451,7 +3355,6 @@ class TestHourlyMasterWorkflow:
             "python scripts/vllm/check_git_blob_sizes.py",
             "python scripts/vllm/check_dashboard_state_storage_budget.py",
             "python scripts/vllm/dashboard_state.py prepare",
-            "pytest tests/ -m 'not live_data' -n auto",
             "python scripts/build_site.py --cache-bust-index",
             "python scripts/vllm/public_projection.py create",
             "python scripts/vllm/dashboard_state.py refresh-manifest",
@@ -3526,15 +3429,6 @@ class TestHourlyMasterWorkflow:
         assert "assignees: [context.repo.owner]" in text
         assert "GitHub assignee: ${context.repo.owner}." in text
         assert "cc @${context.repo.owner}" not in text
-
-    def test_deterministic_failure_report_leads_with_concise_test_names(self):
-        text = _load_workflow_text("hourly-master.yml")
-        assert 'line.startswith((b"FAILED ", b"ERROR "))' in text
-        assert "failures[-16_000:]" in text
-        assert "base64.b64encode" in text
-        assert "steps.run-tests.outputs.failures" in text
-        assert "**Failing deterministic tests:**" in text
-
 
 class TestNoOrphanedCronSchedules:
     """Ensure only the approved collectors own recurring cron schedules."""
@@ -5375,21 +5269,6 @@ class TestAlertAutomationWorkflow:
         assert "dashboard_state.py prepare" in text
         assert "dashboard_state.py create-commit" in text
         assert "git push origin HEAD:main" not in text
-
-    def test_hourly_render_reproduces_the_committed_readme(self, tmp_path, monkeypatch):
-        """The hourly run rewrites README.md from render.py; prose added only to the README is lost."""
-        import render
-
-        monkeypatch.setattr(render, "ROOT", tmp_path)
-        config = yaml.safe_load(render.CONFIG.read_text())
-        render.render_readme(config, render.load_all_data(config))
-
-        def without_timestamp(text: str) -> list[str]:
-            return [line for line in text.splitlines() if "Last updated: **" not in line]
-
-        assert without_timestamp((tmp_path / "README.md").read_text()) == without_timestamp(
-            (REPO_ROOT / "README.md").read_text()
-        )
 
     def test_retired_ticketing_automation_stays_retired(self):
         text = _load_workflow_text("hourly-master.yml")

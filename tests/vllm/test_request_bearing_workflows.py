@@ -155,19 +155,6 @@ def test_data_collection_serializes_before_a_failure_surviving_reservation() -> 
     amd_matrix = next(step for step in steps if step.get("name") == "Collect AMD test matrix")
     assert "BUILDKITE_TOKEN" not in (amd_matrix.get("env") or {})
 
-    tests = next(step for step in steps if step.get("name") == "Run test suite")
-    assert "BUILDKITE_TOKEN" not in tests.get("env", {})
-    assert "BUILDKITE_API_TOKEN" not in tests.get("env", {})
-    for name in (
-        "BUILDKITE_TOKEN",
-        "BUILDKITE_API_TOKEN",
-        "BUILDKITE_REQUEST_GUARD_FILE",
-        "BUILDKITE_REQUEST_GUARD_ATTEMPT_ID",
-        "BUILDKITE_REQUEST_GUARD_ALLOWANCE",
-        "GITHUB_REQUEST_STATE_FILE",
-    ):
-        assert f"-u {name}" in tests["run"]
-
     request_report = next(
         step
         for step in steps
@@ -406,12 +393,12 @@ def test_workflow_drift_supersedes_publication_and_redispatches_once(tmp_path: P
         "gh": f'[ -z "$GH_FAILS" ] || exit 1; cat >> "{dispatched}"; echo >> "{dispatched}"',
         "sleep": "exit 0",
     }
-    inputs = {"ci_days": "13", "skip_tests": "true", "reset_perf_eval": "false",
+    inputs = {"ci_days": "13", "reset_perf_eval": "false",
               "dns_generation": "dns-g", "queue_generation": "queue-g",
               "watchdog_generation": "2026-10-20T00:32:36Z", "recovery_key": "0" * 64}
     env = {"REQUEST_MODE": "reserved", "ACTUAL_REQUEST_STARTS": "62",
            "BUILDKITE_REQUEST_GUARD_ATTEMPT_ID": "data-1-1",
-           "HOURLY_CI_DAYS": inputs["ci_days"], "HOURLY_SKIP_TESTS": inputs["skip_tests"],
+           "HOURLY_CI_DAYS": inputs["ci_days"],
            "HOURLY_RESET_PERF_EVAL": inputs["reset_perf_eval"],
            "HOURLY_DNS_GENERATION_INPUT": inputs["dns_generation"],
            "HOURLY_QUEUE_GENERATION_INPUT": inputs["queue_generation"],

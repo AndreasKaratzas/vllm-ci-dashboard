@@ -7,7 +7,8 @@ run-name: >-
     inputs.queue_generation != '' && format(' [queue:{0}]', inputs.recovery_key) ||
     inputs.watchdog_generation != '' && format(' [full:{0}]', inputs.recovery_key) || '' }}
 
-# Single unified cron job that runs all data collection, tests, and deploy.
+# Single unified cron job that runs all data collection, live-data validation,
+# and deploy. The source test suite gates code in ci.yml, never publication.
 # Replaces the legacy CI collection/update schedules. The synthetic site
 # monitor remains independent so it can detect failures after deployment.
 # Those workflows keep their workflow_dispatch triggers for manual runs.
@@ -35,10 +36,6 @@ on:
         description: 'Days of CI history to fetch'
         required: false
         default: '8'
-      skip_tests:
-        description: 'Skip deterministic pytest run (live publication audit still runs)'
-        required: false
-        default: 'false'
       reset_perf_eval:
         description: 'One-time: wipe the perf-eval event log and backfill from Buildkite artifacts'
         required: false
@@ -138,7 +135,6 @@ jobs:
       - name: Validate and normalize workflow inputs
         env:
           RAW_CI_DAYS: ${{ inputs.ci_days }}
-          RAW_SKIP_TESTS: ${{ inputs.skip_tests }}
           RAW_RESET_PERF_EVAL: ${{ inputs.reset_perf_eval }}
           RAW_DNS_GENERATION: ${{ inputs.dns_generation }}
           RAW_QUEUE_GENERATION: ${{ inputs.queue_generation }}
@@ -185,7 +181,6 @@ jobs:
 
           normalized = {
               "HOURLY_CI_DAYS": str(days),
-              "HOURLY_SKIP_TESTS": boolean("RAW_SKIP_TESTS"),
               "HOURLY_RESET_PERF_EVAL": boolean("RAW_RESET_PERF_EVAL"),
               "HOURLY_DNS_GENERATION_INPUT": timestamp("RAW_DNS_GENERATION"),
               "HOURLY_QUEUE_GENERATION_INPUT": timestamp("RAW_QUEUE_GENERATION"),
@@ -219,9 +214,8 @@ jobs:
                   handle.write(f"{key}={value}\n")
           PY
 
-      # cspell:ignore xdist
       - name: Install dependencies
-        run: pip install -c constraints.txt requests pyyaml pytest pytest-xdist cryptography
+        run: pip install -c constraints.txt requests pyyaml pytest cryptography
 
       - name: Install deny-all queue reconciliation request guard
         id: queue-zero-request-guard
@@ -934,15 +928,12 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$PUBLICATION_CODE_SHA" =~ ^[0-9a-f]{40}$ ]]
-          # The state snapshot retains the whole dashboards root. These two
-          # authored guides belong to the captured code, rather than its old
-          # generated reports; restore them only after full state validation.
-          for GUIDE in dashboards/dashboard-audit.md dashboards/dashboard-cleanup.md; do
-            GIT_NO_LAZY_FETCH=1 git cat-file -e "$PUBLICATION_CODE_SHA:$GUIDE"
-          done
+          # dashboards/ and README.md remain state roots so that published
+          # states stay restorable, but nothing generates them any more: the
+          # captured code is their only author.
+          rm -rf -- dashboards README.md
           GIT_NO_LAZY_FETCH=1 git restore \
-            --source="$PUBLICATION_CODE_SHA" --worktree -- \
-            dashboards/dashboard-audit.md dashboards/dashboard-cleanup.md
+            --source="$PUBLICATION_CODE_SHA" --worktree -- dashboards README.md
 
       - name: Restore docker builds seed when the state predates it
         run: |
@@ -2169,7 +2160,7 @@ jobs:
             esac
           done
 
-      # Reconcile every candidate data transaction before tests, rendering, or
+      # Reconcile every candidate data transaction before rendering or
       # issue side effects. Collector failures force an atomic last-known-good
       # restore; global/code/audit failures remain fatal in the selector.
       - name: Select validated publication surfaces
@@ -2313,7 +2304,7 @@ jobs:
           steps.request-attempt.outputs.request_mode == 'reserved'
         run: python scripts/vllm/build_operations_snapshot.py --input-dir data/vllm/ci --output data/vllm/ci/operations_v2.json.gz
 
-      - name: Render dashboards after publication selection
+      - name: Render site data after publication selection
         if: >-
           inputs.dns_generation != '' ||
           inputs.queue_generation != '' ||
@@ -2412,8 +2403,8 @@ jobs:
           echo "generated_at=$GENERATED_AT" >> "$GITHUB_OUTPUT"
 
       # Live-data validation remains in the publication lane. It runs after all
-      # selected-data watchers and rendering, independently of deterministic
-      # pytest, and is enforced before any commit or deployment.
+      # selected-data watchers and rendering, and is enforced before any commit
+      # or deployment. The source test suite gates code in ci.yml only.
       - name: Live publication audit
         id: live-data-audit
         if: >-
@@ -2538,107 +2529,6 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
-      # ── Phase 4: Deterministic tests ──
-      - name: Run test suite
-        if: >-
-          (inputs.dns_generation != '' ||
-           inputs.queue_generation != '' ||
-           steps.request-attempt.outputs.request_mode == 'reserved') &&
-          (inputs.dns_generation != '' ||
-           inputs.queue_generation != '' ||
-           github.event.inputs.skip_tests != 'true')
-        id: run-tests
-        timeout-minutes: 13
-        env:
-          CI: "1"
-          MAX_DATA_AGE_HOURS: "36"
-        run: |
-          set +e
-          # This child process is intentionally both tokenless and guardless.
-          # The outer workflow retains its real guard identity for every other
-          # process; guard unit tests need a blank transport class in order to
-          # install synthetic identities without weakening identity replacement.
-          # Simulated GitHub clocks must also be isolated from collector cooldowns.
-          env \
-            -u BUILDKITE_TOKEN \
-            -u BUILDKITE_API_TOKEN \
-            -u BUILDKITE_REQUEST_GUARD_FILE \
-            -u BUILDKITE_REQUEST_GUARD_ATTEMPT_ID \
-            -u BUILDKITE_REQUEST_GUARD_ALLOWANCE \
-            -u GITHUB_REQUEST_STATE_FILE \
-            timeout --signal=TERM --kill-after=15s 11m \
-            pytest tests/ -m 'not live_data' -n auto -v --tb=short -o faulthandler_timeout=60 2>&1 | tee test-output.txt
-          EXIT_CODE=${PIPESTATUS[0]}
-          set -e
-          # Transport bounded opaque values as one-line base64. Pytest output can
-          # contain arbitrary delimiter strings, backticks, and expression syntax.
-          python - "$EXIT_CODE" <<'PY'
-          import base64
-          import os
-          import sys
-          from pathlib import Path
-
-          path = Path("test-output.txt")
-          with path.open("rb") as handle:
-              handle.seek(0, 2)
-              size = handle.tell()
-              handle.seek(max(0, size - 512_000))
-              tail = handle.read()
-          if size > len(tail):
-              tail = tail.split(b"\n", 1)[-1]
-          lines = tail.splitlines()
-          summary = (lines[-1] if lines else b"No terminal pytest summary found")[-4_096:]
-          failures = b"\n".join(
-              line for line in lines if line.startswith((b"FAILED ", b"ERROR "))
-          )
-          failures = (
-              failures[-16_000:]
-              if failures
-              else b"No concise failure summary captured."
-          )
-          output = b"\n".join(lines[-200:])[-60_000:]
-
-          def encoded(value: bytes) -> str:
-              return base64.b64encode(value).decode("ascii")
-
-          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as handle:
-              handle.write(f"exit_code={sys.argv[1]}\n")
-              handle.write(f"summary={encoded(summary)}\n")
-              handle.write(f"failures={encoded(failures)}\n")
-              handle.write(f"output={encoded(output)}\n")
-          PY
-
-      - name: Stage bounded deterministic test diagnostics
-        if: >-
-          always() && steps.run-tests.outcome != 'skipped' &&
-          (inputs.dns_generation != '' ||
-           inputs.queue_generation != '' ||
-           steps.request-attempt.outputs.request_mode == 'reserved')
-        timeout-minutes: 1
-        run: |
-          DIAGNOSTIC_DIR="${RUNNER_TEMP:?}/dashboard-test-diagnostics"
-          mkdir -p "$DIAGNOSTIC_DIR"
-          if [ -f test-output.txt ]; then
-            tail -c 1048576 test-output.txt > "$DIAGNOSTIC_DIR/test-output.txt"
-          else
-            printf '%s\n' 'Pytest did not produce test-output.txt.' > "$DIAGNOSTIC_DIR/test-output.txt"
-          fi
-
-      - name: Upload bounded deterministic test diagnostics
-        if: >-
-          always() && steps.run-tests.outcome != 'skipped' &&
-          (inputs.dns_generation != '' ||
-           inputs.queue_generation != '' ||
-           steps.request-attempt.outputs.request_mode == 'reserved')
-        timeout-minutes: 2
-        continue-on-error: true
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
-        with:
-          name: deterministic-test-output
-          path: ${{ runner.temp }}/dashboard-test-diagnostics/test-output.txt
-          if-no-files-found: ignore
-          retention-days: 7
-
       # Preserve exact prepared bytes only when validation fails. This private
       # diagnostic never substitutes for validation or grants publication credit.
       - name: Capture exact collected candidate for offline diagnostics
@@ -2652,10 +2542,7 @@ jobs:
           steps.publication-selector.outcome == 'success' && (
             steps.live-data-audit.outcome == 'failure' ||
             (steps.live-data-audit.outputs.exit_code != '' &&
-             steps.live-data-audit.outputs.exit_code != '0') ||
-            steps.run-tests.outcome == 'failure' ||
-            (steps.run-tests.outputs.exit_code != '' &&
-             steps.run-tests.outputs.exit_code != '0')
+             steps.live-data-audit.outputs.exit_code != '0')
           )
         continue-on-error: true
         env:
@@ -2664,8 +2551,6 @@ jobs:
           EXPECTED_CANDIDATE_GENERATION: ${{ steps.state-candidate.outputs.generation_id }}
           LIVE_AUDIT_OUTCOME: ${{ steps.live-data-audit.outcome }}
           LIVE_AUDIT_EXIT_CODE: ${{ steps.live-data-audit.outputs.exit_code }}
-          TEST_OUTCOME: ${{ steps.run-tests.outcome }}
-          TEST_EXIT_CODE: ${{ steps.run-tests.outputs.exit_code }}
         run: |
           set -euo pipefail
           python scripts/vllm/capture_dashboard_candidate.py \
@@ -2673,8 +2558,6 @@ jobs:
             --expected-generation-id "$EXPECTED_CANDIDATE_GENERATION" \
             --live-audit-outcome "$LIVE_AUDIT_OUTCOME" \
             --live-audit-exit-code "$LIVE_AUDIT_EXIT_CODE" \
-            --test-outcome "$TEST_OUTCOME" \
-            --test-exit-code "$TEST_EXIT_CODE" \
             --output "$RUNNER_TEMP/collected-candidate-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
 
       - name: Upload exact collected candidate diagnostics
@@ -2703,33 +2586,13 @@ jobs:
            steps.request-attempt.outputs.request_mode == 'reserved') &&
           steps.publication-selector.outcome == 'success' && (
             steps.live-data-audit.outcome != 'success' ||
-            steps.live-data-audit.outputs.exit_code != '0' ||
-            (
-              (
-                inputs.dns_generation != '' ||
-                inputs.queue_generation != '' ||
-                github.event.inputs.skip_tests != 'true'
-              ) &&
-              steps.run-tests.outputs.exit_code != '0'
-            )
+            steps.live-data-audit.outputs.exit_code != '0'
           )
         run: |
-          FAILED=0
-          if [ "${{ steps.live-data-audit.outcome }}" != "success" ] || \
-             [ "${{ steps.live-data-audit.outputs.exit_code }}" != "0" ]; then
-            echo "::error::Live publication audit failed; refusing to publish an invalid data snapshot."
-            FAILED=1
-          fi
-          if { [ -n "$HOURLY_DNS_GENERATION_INPUT" ] || \
-               [ -n "$HOURLY_QUEUE_GENERATION_INPUT" ] || \
-               [ "$HOURLY_SKIP_TESTS" != "true" ]; } && \
-             [ "${{ steps.run-tests.outputs.exit_code }}" != "0" ]; then
-            echo "::error::Deterministic dashboard tests failed; refusing to publish an unvalidated site."
-            FAILED=1
-          fi
-          exit "$FAILED"
+          echo "::error::Live publication audit failed; refusing to publish an invalid data snapshot."
+          exit 1
 
-      # ── Phase 5: Assemble, publish state, and deploy ──
+      # ── Phase 4: Assemble, publish state, and deploy ──
       - name: Assemble site
         id: site-assembly
         if: >-
@@ -2898,7 +2761,6 @@ jobs:
             echo "state_tree=$DASHBOARD_CANDIDATE_STATE_TREE"
             echo "published_sha=$PUBLICATION_CODE_SHA"
             echo "code_sha=$PUBLICATION_CODE_SHA"
-            echo "local_test_gap_safe=true"
           } >> "$GITHUB_OUTPUT"
           echo "Atomically rotated dashboard state to $DASHBOARD_CANDIDATE_STATE_SHA (code $PUBLICATION_CODE_SHA)."
 
@@ -2966,13 +2828,12 @@ jobs:
           fi
           PAYLOAD="$(jq -n \
             --arg ci_days "$HOURLY_CI_DAYS" \
-            --arg skip_tests "$HOURLY_SKIP_TESTS" \
             --arg reset_perf_eval "$HOURLY_RESET_PERF_EVAL" \
             --arg dns_generation "$HOURLY_DNS_GENERATION_INPUT" \
             --arg queue_generation "$HOURLY_QUEUE_GENERATION_INPUT" \
             --arg watchdog_generation "$HOURLY_WATCHDOG_GENERATION_INPUT" \
             --arg recovery_key "$RAW_RECOVERY_KEY" \
-            '{ref: "main", inputs: {ci_days: $ci_days, skip_tests: $skip_tests,
+            '{ref: "main", inputs: {ci_days: $ci_days,
               reset_perf_eval: $reset_perf_eval, dns_generation: $dns_generation,
               queue_generation: $queue_generation,
               watchdog_generation: $watchdog_generation, recovery_key: $recovery_key}}')"
@@ -3388,193 +3249,13 @@ jobs:
           PY
           echo "Confirmed canonical queue generation $HOURLY_QUEUE_GENERATION_INPUT."
 
-      - name: Establish publication recovery validation
-        id: publication-recovery-validation
-        if: >-
-          (inputs.dns_generation != '' ||
-          inputs.queue_generation != '' ||
-          steps.request-attempt.outputs.request_mode == 'reserved') &&
-          success() &&
-          steps.publication-selector.outcome == 'success' &&
-          steps.publication-selector.outputs.degraded == 'false' &&
-          steps.live-data-audit.outcome == 'success' &&
-          steps.live-data-audit.outputs.exit_code == '0' &&
-          steps.pages-deploy.outcome == 'success' &&
-          steps.final-deploy-validation.outcome == 'success' && (
-            (inputs.dns_generation == '' && inputs.queue_generation == '') ||
-            steps.dns-target-confirmation.outcome == 'success' ||
-            steps.queue-target-confirmation.outcome == 'success'
-          )
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
-        env:
-          HOURLY_PUBLICATION_SHA: ${{ steps.publication-commit.outputs.published_sha }}
-          HOURLY_LOCAL_TEST_GAP_SAFE: ${{ steps.publication-commit.outputs.local_test_gap_safe }}
-          HOURLY_TEST_OUTCOME: ${{ steps.run-tests.outcome }}
-          HOURLY_TEST_EXIT_CODE: ${{ steps.run-tests.outputs.exit_code }}
-        with:
-          script: |
-            const publicationSha = process.env.HOURLY_PUBLICATION_SHA || '';
-            const localTestGapSafe =
-              (process.env.HOURLY_LOCAL_TEST_GAP_SAFE || '') === 'true';
-            const testOutcome = process.env.HOURLY_TEST_OUTCOME || '';
-            const testExitCode = process.env.HOURLY_TEST_EXIT_CODE || '';
-            const testsIntentionallySkipped =
-              (process.env.HOURLY_SKIP_TESTS || '') === 'true';
-            const targetedDns =
-              (process.env.HOURLY_DNS_GENERATION_INPUT || '') !== '';
-            const targetedQueue =
-              (process.env.HOURLY_QUEUE_GENERATION_INPUT || '') !== '';
-            const setValidation = (eligible, source, codeSha = '', runUrl = '') => {
-              core.setOutput('eligible', eligible ? 'true' : 'false');
-              core.setOutput('source', source);
-              core.setOutput('code_sha', codeSha);
-              core.setOutput('run_url', runUrl);
-            };
-
-            if (targetedDns) {
-              const localTestsPassed =
-                testOutcome === 'success' && testExitCode === '0';
-              if (!localTestsPassed) {
-                setValidation(false, 'targeted-dns-tests-not-successful');
-                core.warning(
-                  'Targeted DNS recovery is ineligible because the exact ' +
-                  'published code did not pass deterministic tests.',
-                );
-                return;
-              }
-              setValidation(true, 'targeted-dns', publicationSha, '');
-              console.log(
-                'Recovery is eligible: the requested DNS generation was ' +
-                'validated in the exact fully healthy canonical publication.',
-              );
-              return;
-            }
-
-            if (targetedQueue) {
-              const localTestsPassed =
-                testOutcome === 'success' && testExitCode === '0';
-              if (!localTestsPassed) {
-                setValidation(false, 'targeted-queue-tests-not-successful');
-                core.warning(
-                  'Targeted queue recovery is ineligible because the exact ' +
-                  'published code did not pass deterministic tests.',
-                );
-                return;
-              }
-              setValidation(true, 'targeted-queue', publicationSha, '');
-              console.log(
-                'Recovery is eligible: the requested queue generation was ' +
-                'validated in the exact fully healthy canonical publication.',
-              );
-              return;
-            }
-
-            const localTestsPassed =
-              testOutcome === 'success' && testExitCode === '0';
-            if (localTestsPassed && localTestGapSafe) {
-              setValidation(true, 'hourly-tests', publicationSha, '');
-              console.log(
-                `Recovery is eligible: this publication tested ${publicationSha}.`,
-              );
-              return;
-            }
-            const needsSeparateCi = (
-              testsIntentionallySkipped && testOutcome === 'skipped'
-            ) || (localTestsPassed && !localTestGapSafe);
-            if (!needsSeparateCi) {
-              setValidation(false, 'tests-not-successful');
-              console.log(
-                'Recovery is ineligible because deterministic tests neither passed ' +
-                'nor were intentionally skipped for an expedited publication.',
-              );
-              return;
-            }
-            if (!/^[0-9a-f]{40}$/.test(publicationSha)) {
-              setValidation(false, 'invalid-publication-sha');
-              core.warning('Cannot validate recovery: published SHA is invalid.');
-              return;
-            }
-
-            // GITHUB_TOKEN-authored data commits do not start CI. For an expedited
-            // publication (or a push rebased beyond the locally tested baseline),
-            // accept a separately green code SHA only if it is an ancestor of the
-            // published snapshot and every intervening commit is one of this
-            // workflow's bot-authored data-only publication commits.
-            const response = await github.rest.actions.listWorkflowRuns({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              workflow_id: 'ci.yml',
-              branch: 'main',
-              event: 'push',
-              status: 'completed',
-              per_page: 100,
-            });
-            const successfulRuns = (response.data.workflow_runs || [])
-              .filter(run => run.conclusion === 'success')
-              .sort((left, right) =>
-                Date.parse(right.created_at || 0) - Date.parse(left.created_at || 0)
-              )
-              .slice(0, 10);
-            for (const run of successfulRuns) {
-              const codeSha = String(run.head_sha || '');
-              if (!/^[0-9a-f]{40}$/.test(codeSha)) continue;
-              let comparison;
-              try {
-                comparison = await github.rest.repos.compareCommitsWithBasehead({
-                  owner: context.repo.owner,
-                  repo: context.repo.repo,
-                  basehead: `${codeSha}...${publicationSha}`,
-                  per_page: 100,
-                });
-              } catch (error) {
-                core.warning(
-                  `Could not compare green CI SHA ${codeSha} with ${publicationSha}: ` +
-                  String(error.message || error),
-                );
-                continue;
-              }
-              const commits = comparison.data.commits || [];
-              const comparisonIsComplete =
-                Number(comparison.data.ahead_by || 0) === commits.length;
-              const isAncestor = comparison.data.behind_by === 0 &&
-                ['ahead', 'identical'].includes(comparison.data.status);
-              const botIdentity = value =>
-                String(value || '').toLowerCase() === 'github-actions[bot]';
-              const isGeneratedPublicationCommit = commit => {
-                const subject = String(commit.commit?.message || '').split('\n')[0];
-                const authorIsBot = botIdentity(commit.author?.login) ||
-                  botIdentity(commit.commit?.author?.name);
-                const committerIsBot = botIdentity(commit.committer?.login) ||
-                  botIdentity(commit.commit?.committer?.name);
-                return /^auto: update data(?:\s|$)/.test(subject) &&
-                  authorIsBot && committerIsBot;
-              };
-              if (!comparisonIsComplete || !isAncestor ||
-                  !commits.every(isGeneratedPublicationCommit)) {
-                continue;
-              }
-              setValidation(true, 'separate-ci', codeSha, run.html_url || '');
-              console.log(
-                `Recovery is eligible: CI run ${run.id} validated code SHA ` +
-                `${codeSha}; ${commits.length} bot publication commit(s) lead to ` +
-                `${publicationSha}.`,
-              );
-              return;
-            }
-            setValidation(false, 'no-green-code-ancestor');
-            core.warning(
-              `Publication ${publicationSha} has no separately green code ` +
-              'ancestor separated only by bot-authored data commits; recovery will not advance.',
-            );
-
-      # ── Phase 6: Hourly publication incident management ──
+      # ── Phase 5: Hourly publication incident management ──
       - name: Create hourly validation incident
         if: >-
           inputs.dns_generation == '' && inputs.queue_generation == '' &&
           steps.request-attempt.outputs.request_mode == 'reserved' &&
           always() && (failure() || steps.publication-commit.outputs.superseded != 'true') && (
             failure() ||
-            (steps.run-tests.outputs.exit_code != '0' && steps.run-tests.outputs.exit_code != '') ||
             (
               steps.publication-selector.outcome == 'success' &&
               steps.live-data-audit.outcome != 'success'
@@ -3590,10 +3271,6 @@ jobs:
           )
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         env:
-          HOURLY_TEST_EXIT_CODE: ${{ steps.run-tests.outputs.exit_code }}
-          HOURLY_TEST_SUMMARY: ${{ steps.run-tests.outputs.summary }}
-          HOURLY_TEST_FAILURES: ${{ steps.run-tests.outputs.failures }}
-          HOURLY_TEST_OUTPUT: ${{ steps.run-tests.outputs.output }}
           HOURLY_SELECTOR_OUTCOME: ${{ steps.publication-selector.outcome }}
           HOURLY_SELECTOR_DIAGNOSTICS: ${{ steps.publication-selector.outputs.diagnostic_findings_b64 }}
           HOURLY_CI_CORE_OUTCOME: ${{ steps.ci-core-validation.outcome }}
@@ -3615,24 +3292,6 @@ jobs:
         with:
           script: |
             const fs = require('fs');
-            const testExitCode = process.env.HOURLY_TEST_EXIT_CODE || '';
-            const hasTestFailure = testExitCode !== '' && testExitCode !== '0';
-            const decodeOutput = (value, fallback) => {
-              if (!value) return fallback;
-              return Buffer.from(value, 'base64').toString('utf8');
-            };
-            const testSummary = decodeOutput(
-              process.env.HOURLY_TEST_SUMMARY,
-              'Tests did not run',
-            );
-            const failures = decodeOutput(
-              process.env.HOURLY_TEST_FAILURES,
-              'No concise failure summary captured.',
-            );
-            const output = decodeOutput(
-              process.env.HOURLY_TEST_OUTPUT,
-              'No output captured',
-            );
             const selectorOutcome = process.env.HOURLY_SELECTOR_OUTCOME || 'unknown';
             const hasCiCoreFailure = process.env.HOURLY_CI_CORE_OUTCOME === 'failure';
             const selectorDegraded = (process.env.HOURLY_SELECTOR_DEGRADED || '') === 'true';
@@ -3660,7 +3319,7 @@ jobs:
               .map(([stage]) => stage);
             const hasDeploymentFailure = deploymentFailures.length > 0;
             const hasUnclassifiedWorkflowFailure = priorJobStatus === 'failure' &&
-              !hasTestFailure && selectorOutcome !== 'failure' &&
+              selectorOutcome !== 'failure' &&
               !hasCiCoreFailure && !hasLiveAuditFailure && !hasDeploymentFailure;
             let liveAuditFindings = [];
             try {
@@ -3743,20 +3402,6 @@ jobs:
               .replace(/\b\d+(?:\.\d+)?\b/g, '<number>')
               .replace(/\s+/g, ' ')
               .trim();
-            const failureRecords = failures.split('\n').map(line => {
-              const clean = stripAnsi(line).trim();
-              const match = clean.match(/^(FAILED|ERROR)\s+(.+)$/);
-              if (!match) return null;
-              const separator = match[2].indexOf(' - ');
-              const node = separator === -1 ? match[2] : match[2].slice(0, separator);
-              const detail = separator === -1 ? '' : match[2].slice(separator + 3);
-              return detail
-                ? `${match[1]} ${node} - ${normalizeDiagnostic(detail)}`
-                : `${match[1]} ${node}`;
-            }).filter(Boolean);
-            const normalizedFailureNodes = [...new Set(failureRecords.map(record =>
-              record.replace(/\s+-\s+.*$/, ''),
-            ))].sort();
             const candidatePublicationFindings = [
               ...(Array.isArray(publicationState.candidate_errors)
                 ? publicationState.candidate_errors : []),
@@ -3839,8 +3484,6 @@ jobs:
                 .map(finding => String(finding.code || 'unknown')),
             )].sort();
             const signalEvidence = [...new Set([
-              ...(hasTestFailure
-                ? normalizedFailureNodes.map(node => `deterministic:${node}`) : []),
               ...((selectorOutcome === 'failure' || earlyCiCoreBlocked || selectorAlertable)
                 ? (publicationConditionSignals.length
                   ? publicationConditionSignals.map(
@@ -3877,9 +3520,6 @@ jobs:
             if (hasLiveAuditFailure) {
               summaryParts.push(`live audit: ${liveAuditSummary}`);
             }
-            if (hasTestFailure) {
-              summaryParts.push(`deterministic tests: ${testSummary}`);
-            }
             const summary = summaryParts.join('; ') || 'hourly publication validation failed';
             const fingerprintSource = signalEvidence.join('\n') ||
               `validation:${normalizeDiagnostic(summary)}`;
@@ -3903,18 +3543,18 @@ jobs:
                 ? 'Degraded Publication'
                 : hasLiveAuditFailure
                   ? 'Live Publication Audit Failure'
-                  : 'Deterministic Test Failure';
+                  : 'Hourly Validation Failure';
             const degradedSurfaces = Array.isArray(publicationState.degraded_surfaces)
               ? publicationState.degraded_surfaces.join(', ') : '';
             const isDnsOnlyIncident =
               selectorOutcome === 'success' && selectorDegraded &&
-              !hasTestFailure && !hasLiveAuditFailure &&
+              !hasLiveAuditFailure &&
               !hasDeploymentFailure && !hasUnclassifiedWorkflowFailure &&
               selectedPublicationSurfaces.length === 1 &&
               selectedPublicationSurfaces[0] === 'dns_health';
             const isQueueOnlyIncident =
               selectorOutcome === 'success' && selectorDegraded &&
-              !hasTestFailure && !hasLiveAuditFailure &&
+              !hasLiveAuditFailure &&
               !hasDeploymentFailure && !hasUnclassifiedWorkflowFailure &&
               selectedPublicationSurfaces.length === 1 &&
               selectedPublicationSurfaces[0] === 'queue';
@@ -3952,21 +3592,6 @@ jobs:
                 '',
                 '```text',
                 liveAuditOutput.slice(-4000),
-                '```',
-                '</details>',
-              ] : []),
-              ...(hasTestFailure ? [
-                '',
-                '**Failing deterministic tests:**',
-                '',
-                '```text',
-                failures.slice(0, 8000),
-                '```',
-                '',
-                '<details><summary>Full test output (last 200 lines)</summary>',
-                '',
-                '```',
-                output.slice(-4000),
                 '```',
                 '</details>',
               ] : []),
@@ -4076,7 +3701,7 @@ jobs:
             };
             const resetOnlyDegradation = selectorDegraded &&
               !selectorAlertable && transientAlertSuppressed &&
-              selectorOutcome === 'success' && !hasTestFailure &&
+              selectorOutcome === 'success' &&
               !hasLiveAuditFailure && !hasDeploymentFailure &&
               !hasUnclassifiedWorkflowFailure;
             if (resetOnlyDegradation) {
@@ -4197,22 +3822,28 @@ jobs:
 
       - name: Close issue after healthy publication
         if: >-
-          success() &&
           (inputs.dns_generation != '' ||
-           inputs.queue_generation != '' ||
-           steps.request-attempt.outputs.request_mode == 'reserved') &&
+          inputs.queue_generation != '' ||
+          steps.request-attempt.outputs.request_mode == 'reserved') &&
+          success() &&
           steps.publication-selector.outcome == 'success' &&
           steps.publication-selector.outputs.degraded == 'false' &&
           steps.live-data-audit.outcome == 'success' &&
           steps.live-data-audit.outputs.exit_code == '0' &&
-          steps.publication-recovery-validation.outcome == 'success' &&
-          steps.publication-recovery-validation.outputs.eligible == 'true'
+          steps.publication-commit.outputs.state_sha != '' &&
+          steps.pages-deploy.outcome == 'success' &&
+          steps.final-deploy-validation.outcome == 'success' && (
+            (inputs.dns_generation == '' && inputs.queue_generation == '') ||
+            steps.dns-target-confirmation.outcome == 'success' ||
+            steps.queue-target-confirmation.outcome == 'success'
+          )
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         env:
-          HOURLY_RECOVERY_VALIDATION_SOURCE: ${{ steps.publication-recovery-validation.outputs.source }}
-          HOURLY_RECOVERY_CODE_SHA: ${{ steps.publication-recovery-validation.outputs.code_sha }}
+          HOURLY_RECOVERY_VALIDATION_SOURCE: >-
+            ${{ inputs.dns_generation != '' && 'targeted-dns' ||
+            inputs.queue_generation != '' && 'targeted-queue' || 'full-publication' }}
+          HOURLY_RECOVERY_CODE_SHA: ${{ steps.publication-commit.outputs.published_sha }}
           HOURLY_RECOVERY_STATE_SHA: ${{ steps.publication-commit.outputs.state_sha }}
-          HOURLY_RECOVERY_CI_URL: ${{ steps.publication-recovery-validation.outputs.run_url }}
         with:
           script: |
             const fs = require('fs');
@@ -4231,11 +3862,10 @@ jobs:
                 process.env.HOURLY_RECOVERY_VALIDATION_SOURCE || 'unknown',
               validationCodeSha: process.env.HOURLY_RECOVERY_CODE_SHA || '',
               validationStateSha: process.env.HOURLY_RECOVERY_STATE_SHA || '',
-              validationCiUrl: process.env.HOURLY_RECOVERY_CI_URL || '',
               validationCoreGeneratedAt: operations.shell?.core_generated_at || '',
             });
 
-      # ── Phase 7: Health check ──
+      # ── Phase 6: Health check ──
       - name: Health check
         if: >-
           inputs.dns_generation == '' && inputs.queue_generation == '' &&

@@ -911,7 +911,7 @@ def test_node_general_recovery_uses_two_states_or_matching_site_health_and_reset
         const core = {warning: message => { throw new Error(message); }};
         const publish = (
           harness, stateSha, codeSha = codeA, coreGeneratedAt = '',
-          validationSource = 'hourly-tests',
+          validationSource = 'full-publication',
         ) =>
           recovery.closeHourlyIncident({
             github: harness.github,

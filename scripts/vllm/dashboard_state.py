@@ -71,7 +71,6 @@ ALLOWED_TRANSIENT_UNTRACKED = frozenset(
         "live-publication-audit-output.txt",
         "live-publication-audit.json",
         "live-publication-audit.stderr",
-        "test-output.txt",
     }
 )
 
