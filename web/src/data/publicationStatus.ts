@@ -9,6 +9,14 @@ export interface StatusView {
   message: string
 }
 
+/** One affected area: how old its data is and since when its collection has been failing. */
+export interface SurfaceStatus {
+  label?: unknown
+  data_as_of?: unknown
+  failing_since?: unknown
+  last_known_good?: unknown
+}
+
 export interface PublicationStatus {
   schema_version?: number
   mode?: string
@@ -21,6 +29,12 @@ export interface PublicationStatus {
   affected_surface_count?: number
   fallback_surface_count?: number
   fresh_degraded_surface_count?: number
+  /** Oldest core collection time; a queue or DNS refresh restamps generated_at without collecting core data. */
+  core_data_as_of?: string | null
+  /** When the oldest core source passes its stale limit. */
+  core_stale_after?: string | null
+  full_collection_failing?: boolean
+  surfaces?: Record<string, SurfaceStatus>
   /** Present only while some areas are published as unavailable. */
   unavailable_surfaces?: unknown[]
   unavailable_surface_count?: number
@@ -33,6 +47,12 @@ const MODE_VIEWS: Record<string, StatusView> = {
     message:
       'No successful dashboard refresh has been published in the last three hours. Build and test states may have changed since this snapshot.',
   },
+  core_stale: {
+    tone: 'critical',
+    title: 'Core CI data is out of date',
+    message:
+      'The full data collection is failing, so build, test and analytics data is older than its freshness limit and may no longer match CI. Areas that refresh on their own, such as the live queue, can be newer.',
+  },
   degraded: {
     tone: 'warning',
     title: 'Live data is degraded',
@@ -42,12 +62,13 @@ const MODE_VIEWS: Record<string, StatusView> = {
   fallback: {
     tone: 'warning',
     title: 'Using last-known-good data',
-    message: 'Some dashboard areas failed validation, so a previously validated snapshot is being shown.',
+    message: 'The latest collection of some dashboard areas failed validation, so they show their last validated data until a new collection passes.',
   },
   mixed: {
     tone: 'warning',
-    title: 'Dashboard data is partially recovered',
-    message: 'Some areas use last-known-good data while other areas are showing current degraded data.',
+    title: 'Some dashboard areas show older or degraded data',
+    message:
+      'Some areas show their last validated data because their latest collection failed validation; others show current data that did not pass every check.',
   },
   blocked: {
     tone: 'critical',
@@ -96,6 +117,12 @@ function hasHealthyCurrentContract(payload: PublicationStatus) {
   )
 }
 
+/** Whether core data is past its stale limit, judged on the data's own clock rather than the publication's. */
+function coreIsStale(status: PublicationStatus, nowMs: number) {
+  const staleAfter = safeTimestamp(status.core_stale_after)
+  return status.full_collection_failing === true || (staleAfter !== '' && nowMs > Date.parse(staleAfter))
+}
+
 /** Banner for a publication status payload, or null when it is healthy and current. */
 export function viewFor(payload: unknown, nowMs: number = Date.now()): StatusView | null {
   if (!payload || typeof payload !== 'object') return MODE_VIEWS.unavailable!
@@ -108,6 +135,7 @@ export function viewFor(payload: unknown, nowMs: number = Date.now()): StatusVie
   const generatedMs = Date.parse(generatedAt)
   if (generatedMs - nowMs > FUTURE_SKEW_MS) return MODE_VIEWS.unavailable!
   if (nowMs - generatedMs > HEALTHY_MAX_AGE_MS) return MODE_VIEWS.stale!
+  if (coreIsStale(status, nowMs)) return MODE_VIEWS.core_stale!
   if (status.mode === 'current' && status.status === 'healthy') {
     return hasHealthyCurrentContract(status) ? null : MODE_VIEWS.unavailable!
   }
@@ -118,12 +146,30 @@ export function viewFor(payload: unknown, nowMs: number = Date.now()): StatusVie
   return MODE_VIEWS[status.mode ?? ''] ?? MODE_VIEWS.unavailable!
 }
 
+/** Areas on last-known-good data, each with its data time and when its collection began failing. */
+function olderAreas(status: PublicationStatus): string[] {
+  const surfaces = status.surfaces && typeof status.surfaces === 'object' ? Object.values(status.surfaces) : []
+  return surfaces
+    .filter((row) => row && row.last_known_good === true && labels([row.label]).length)
+    .slice(0, 14)
+    .map((row) => {
+      const asOf = safeTimestamp(row.data_as_of)
+      const since = safeTimestamp(row.failing_since)
+      const facts = [asOf && `data as of ${asOf}`, since && `failing since ${since}`].filter(Boolean)
+      return facts.length ? `${row.label} (${facts.join(', ')})` : `${row.label}`
+    })
+}
+
 export function statusDetails(payload: unknown): string[] {
   const status = (payload && typeof payload === 'object' ? payload : {}) as PublicationStatus
   const details: string[] = []
   const areas = labels(status.affected_surfaces)
   const unavailable = labels(status.unavailable_surfaces)
   if (unavailable.length) details.push(`Unavailable areas: ${unavailable.join(', ')}.`)
+  const coreAsOf = safeTimestamp(status.core_data_as_of)
+  if (coreAsOf) details.push(`Core CI data as of: ${coreAsOf}.`)
+  const older = olderAreas(status)
+  if (older.length) details.push(`Older data: ${older.join('; ')}.`)
   if (areas.length) {
     details.push(`Affected areas: ${areas.join(', ')}.`)
   } else if (Number.isInteger(status.affected_surface_count) && status.affected_surface_count! > 0) {

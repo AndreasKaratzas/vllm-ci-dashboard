@@ -36,7 +36,9 @@ def test_publication_status_fields_match_the_live_recovery_consumer() -> None:
 
     assert frozenset(_publication()) == health.PUBLICATION_STATUS_FIELDS
     assert frozenset(projected) == (
-        health.PUBLICATION_STATUS_FIELDS | health.PUBLICATION_STATUS_SURFACE_ID_FIELDS
+        health.PUBLICATION_STATUS_FIELDS
+        | health.PUBLICATION_STATUS_SURFACE_ID_FIELDS
+        | health.PUBLICATION_STATUS_DATA_AGE_FIELDS
     )
 
 
@@ -614,6 +616,34 @@ def test_stale_core_data_fails_under_a_fresh_queue_republication_without_extra_r
     assert stale["publication"]["core_generated_at"] == stale_at
     assert stale["projection"]["verified"] is True
     assert len(stale_fetcher.calls) == len(fresh_fetcher.calls)
+
+
+def test_ten_day_old_last_known_good_surfaces_are_one_core_stale_reason():
+    """Six surfaces on old last-known-good data stay detected, as one incident."""
+    fixture = json.loads(
+        (Path(__file__).with_name("fixtures") / "publication_state_six_fallbacks.json").read_text()
+    )
+    old = health._iso_utc(NOW - timedelta(days=10))
+    sources = _core_sources(**dict.fromkeys(CORE_SOURCES, old))
+    publication = build_site.project_publication_status(
+        {
+            **fixture["publication_state"],
+            "generated_at": health._iso_utc(NOW - timedelta(minutes=5)),
+            "degraded_since": dict.fromkeys(fixture["publication_state"]["degraded_since"], old),
+            "fallback_since": dict.fromkeys(fixture["publication_state"]["fallback_since"], old),
+        },
+        sources=sources,
+    )
+
+    report = health.check_site_health(
+        now=NOW, fetch=Fetcher(publication, core_sources=sources)
+    )
+
+    assert publication["fallback_surface_count"] == 6
+    assert publication["full_collection_failing"] is True
+    assert "unavailable_surfaces" not in publication
+    assert [row["code"] for row in report["reasons"]] == ["core-stale"]
+    assert report["publication"]["core_age_hours"] == 240.0
 
 
 def test_stale_main_cohort_clock_is_core_stale_even_with_fresh_analytics():

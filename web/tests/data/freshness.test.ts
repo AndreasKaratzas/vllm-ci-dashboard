@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { areaSources, coreFreshness, freshnessOf, freshnessRows, queueFreshness, sourceFreshness, type SourceFreshness } from '@/domain/freshness'
+import { areaSources, coreFreshness, coreObservedAt, freshnessOf, freshnessRows, queueFreshness, sourceFreshness, type SourceFreshness } from '@/domain/freshness'
 import { FRESHNESS_LABEL, freshnessChip } from '@/features/freshness/freshness'
 import { loadClassic } from '../classic'
 
@@ -210,5 +210,14 @@ describe('classic sidebar freshness', () => {
       ['Updated 12m ago', ''],
       ['12m ago', ''],
     ])
+  })
+})
+
+describe('coreObservedAt', () => {
+  it('dates a view by its core data, not by the snapshot a queue refresh restamped', () => {
+    const ops = { generated_at: minutesAgo(5), core_generated_at: minutesAgo(28 * 60) }
+    expect(coreObservedAt(ops)).toBe(ops.core_generated_at)
+    expect(coreObservedAt({ generated_at: ops.generated_at, core_generated_at: null })).toBe(ops.generated_at)
+    expect(coreObservedAt(null)).toBeUndefined()
   })
 })

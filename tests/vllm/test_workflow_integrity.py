@@ -4199,8 +4199,7 @@ class TestSiteHealthWorkflow:
         ):
             assert token in recovery_script
         status_fields_match = re.search(
-            r"const statusKeys = \[(?P<fields>.*?)\];\s*"
-            r"const surfaceIdKeys = \[(?P<ids>.*?)\];",
+            r"const statusKeys = \[(?P<fields>.*?)\];",
             recovery_script,
             re.DOTALL,
         )
@@ -4208,11 +4207,6 @@ class TestSiteHealthWorkflow:
         assert frozenset(
             re.findall(r"'([^']+)'", status_fields_match.group("fields"))
         ) == site_health.PUBLICATION_STATUS_FIELDS
-        assert frozenset(
-            re.findall(r"'([^']+)'", status_fields_match.group("ids"))
-        ) == site_health.PUBLICATION_STATUS_SURFACE_ID_FIELDS
-        assert "exactKeys(status, statusKeys)" in recovery_script
-        assert "exactKeys(status, [...statusKeys, ...surfaceIdKeys])" in recovery_script
         assert "status.surface_ids.length !== 0" in recovery_script
         assert "status.degraded_since !== null" in recovery_script
         assert enforce["if"] == "always()"

@@ -14,6 +14,11 @@
       title: 'Dashboard snapshot is stale',
       message: 'No successful dashboard refresh has been published in the last three hours. Build and test states may have changed since this snapshot.',
     }),
+    core_stale: Object.freeze({
+      tone: 'is-critical',
+      title: 'Core CI data is out of date',
+      message: 'The full data collection is failing, so build, test and analytics data is older than its freshness limit and may no longer match CI. Areas that refresh on their own, such as the live queue, can be newer.',
+    }),
     degraded: Object.freeze({
       tone: 'is-warning',
       title: 'Live data is degraded',
@@ -22,12 +27,12 @@
     fallback: Object.freeze({
       tone: 'is-warning',
       title: 'Using last-known-good data',
-      message: 'Some dashboard areas failed validation, so a previously validated snapshot is being shown.',
+      message: 'The latest collection of some dashboard areas failed validation, so they show their last validated data until a new collection passes.',
     }),
     mixed: Object.freeze({
       tone: 'is-warning',
-      title: 'Dashboard data is partially recovered',
-      message: 'Some areas use last-known-good data while other areas are showing current degraded data.',
+      title: 'Some dashboard areas show older or degraded data',
+      message: 'Some areas show their last validated data because their latest collection failed validation; others show current data that did not pass every check.',
     }),
     blocked: Object.freeze({
       tone: 'is-critical',
@@ -54,6 +59,13 @@
     if (generatedMs - current > FUTURE_SKEW_MS) return MODE_VIEWS.unavailable;
     if (current - generatedMs > HEALTHY_MAX_AGE_MS) {
       return MODE_VIEWS.stale;
+    }
+    // Core data is judged on its own clock: a queue or DNS refresh restamps
+    // generated_at without collecting it.
+    const staleAfter = safeTimestamp(payload.core_stale_after);
+    if (payload.full_collection_failing === true
+        || (staleAfter && current > Date.parse(staleAfter))) {
+      return MODE_VIEWS.core_stale;
     }
     if (payload.mode === 'current' && payload.status === 'healthy') {
       return hasHealthyCurrentContract(payload) ? null : MODE_VIEWS.unavailable;
@@ -92,6 +104,43 @@
       .slice(0, 8);
   }
 
+  function olderAreas(payload) {
+    const surfaces = payload.surfaces && typeof payload.surfaces === 'object'
+      ? Object.values(payload.surfaces) : [];
+    return surfaces
+      .filter(row => row && row.last_known_good === true
+        && typeof row.label === 'string' && row.label.length <= 64)
+      .slice(0, 14)
+      .map(row => {
+        const asOf = safeTimestamp(row.data_as_of);
+        const since = safeTimestamp(row.failing_since);
+        const facts = [asOf && `data as of ${asOf}`, since && `failing since ${since}`]
+          .filter(Boolean);
+        return facts.length ? `${row.label} (${facts.join(', ')})` : row.label;
+      });
+  }
+
+  function statusDetails(payload) {
+    const details = [];
+    const coreAsOf = safeTimestamp(payload.core_data_as_of);
+    if (coreAsOf) details.push(`Core CI data as of: ${coreAsOf}.`);
+    const older = olderAreas(payload);
+    if (older.length) details.push(`Older data: ${older.join('; ')}.`);
+    const areas = affectedAreas(payload);
+    if (areas.length) {
+      details.push(`Affected areas: ${areas.join(', ')}.`);
+    } else if (Number.isInteger(payload.affected_surface_count)
+               && payload.affected_surface_count > 0) {
+      const count = Math.min(payload.affected_surface_count, 99);
+      details.push(`${count} dashboard ${count === 1 ? 'area is' : 'areas are'} affected.`);
+    }
+    const degradedSince = safeTimestamp(payload.degraded_since);
+    const generatedAt = safeTimestamp(payload.generated_at);
+    if (degradedSince) details.push(`Degraded since: ${degradedSince}.`);
+    if (generatedAt) details.push(`Status recorded: ${generatedAt}.`);
+    return details;
+  }
+
   function render(payload) {
     const banner = document.getElementById('publication-status-banner');
     if (!banner) return;
@@ -107,20 +156,7 @@
     banner.querySelector('[data-publication-status-title]').textContent = view.title;
     banner.querySelector('[data-publication-status-message]').textContent = view.message;
 
-    const details = [];
-    const areas = affectedAreas(payload || {});
-    if (areas.length) {
-      details.push(`Affected areas: ${areas.join(', ')}.`);
-    } else if (Number.isInteger(payload && payload.affected_surface_count)
-               && payload.affected_surface_count > 0) {
-      const count = Math.min(payload.affected_surface_count, 99);
-      details.push(`${count} dashboard ${count === 1 ? 'area is' : 'areas are'} affected.`);
-    }
-    const degradedSince = safeTimestamp(payload && payload.degraded_since);
-    const generatedAt = safeTimestamp(payload && payload.generated_at);
-    if (degradedSince) details.push(`Degraded since: ${degradedSince}.`);
-    if (generatedAt) details.push(`Status recorded: ${generatedAt}.`);
-
+    const details = statusDetails(payload && typeof payload === 'object' ? payload : {});
     const meta = banner.querySelector('[data-publication-status-meta]');
     meta.textContent = details.join(' ');
     meta.hidden = details.length === 0;
@@ -171,7 +207,7 @@
     }
   }
 
-  window.PublicationStatusBanner = Object.freeze({load, render, start, statusUrl, viewFor});
+  window.PublicationStatusBanner = Object.freeze({load, render, start, statusDetails, statusUrl, viewFor});
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', start, {once: true});
   } else {

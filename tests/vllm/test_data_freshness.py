@@ -8,9 +8,8 @@ produced fresh data files. Designed to run at 9:30 AM CT, after the
 Freshness policy:
   - Data files MUST exist (hard fail if missing).
   - If data is older than WARN_AGE_HOURS (default 3h), emit a warning
-    but skip the test — a brief collection delay is tolerable.
-  - If data is older than MAX_AGE_HOURS (default 36h), fail the test —
-    collection is definitely broken since we fetch every hour.
+    and skip the test. Old data is published labelled with its age; Site
+    Health, not this suite, alerts on it.
 """
 import json
 import logging
@@ -33,9 +32,7 @@ DATA = ROOT / "data"
 
 logger = logging.getLogger(__name__)
 
-# Maximum allowed age before hard failure (hours)
-MAX_AGE_HOURS = int(os.environ.get("MAX_DATA_AGE_HOURS", "36"))
-# Age at which we warn and skip — data is stale but not catastrophically so
+# Age at which we warn and skip
 WARN_AGE_HOURS = int(os.environ.get("WARN_DATA_AGE_HOURS", "3"))
 
 
@@ -58,23 +55,12 @@ def _skip_if_local():
 
 
 def _check_freshness(label: str, ts_str: str):
-    """Check data freshness with a two-tier threshold.
-
-    - age <= WARN_AGE_HOURS: pass silently.
-    - WARN_AGE_HOURS < age <= MAX_AGE_HOURS: log warning and skip.
-    - age > MAX_AGE_HOURS: hard fail — collection is broken.
-    """
+    """Warn and skip when data is older than WARN_AGE_HOURS; never fail on age."""
     age = _age_hours(ts_str)
-    if age > MAX_AGE_HOURS:
-        pytest.fail(
-            f"{label} is {age:.1f}h old (ts={ts_str}, max={MAX_AGE_HOURS}h). "
-            "Data collection appears broken — we fetch every hour."
-        )
     if age > WARN_AGE_HOURS:
         msg = (
             f"{label} is {age:.1f}h old (ts={ts_str}). "
-            f"Expected refresh within {WARN_AGE_HOURS}h since we fetch hourly. "
-            "Skipping for now — investigate if this persists."
+            f"Expected refresh within {WARN_AGE_HOURS}h since we fetch hourly."
         )
         logger.warning(msg)
         warnings.warn(msg, stacklevel=2)

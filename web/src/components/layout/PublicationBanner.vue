@@ -21,14 +21,14 @@ const LINKS = [
 <template>
   <Callout
     v-if="view"
-    tone="soft"
+    :tone="view.tone === 'critical' ? 'hard' : 'soft'"
     :title="view.title"
     :role="view.tone === 'critical' ? 'alert' : 'status'"
     class="motion-safe:animate-in motion-safe:fade-in-0 motion-safe:slide-in-from-top-1 motion-safe:duration-300"
     data-testid="publication-banner"
   >
     <p>{{ view.message }}</p>
-    <p v-if="details.length" class="hidden text-xs sm:block">{{ details.join(' ') }}</p>
+    <p v-if="details.length" class="text-xs">{{ details.join(' ') }}</p>
     <p class="flex flex-wrap gap-x-4 gap-y-1 text-xs">
       <a
         v-for="link in LINKS"

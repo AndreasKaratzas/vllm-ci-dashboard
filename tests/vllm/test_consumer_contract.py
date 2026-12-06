@@ -112,6 +112,7 @@ def test_contract_sections_and_surfaces_are_published():
         CONTRACT["publication_surfaces"]
     )
     assert set(SOURCES["publication_status"]["required"]) <= health.PUBLICATION_STATUS_FIELDS
+    assert set(SOURCES["publication_status"]["optional"]) == health.PUBLICATION_STATUS_DATA_AGE_FIELDS
 
 
 def _literal_strings(function, target_names: set[str]) -> set[str]:

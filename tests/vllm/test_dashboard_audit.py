@@ -2895,13 +2895,12 @@ def test_schema_v2_mixed_state_expires_only_fallback_surfaces(
             "degraded_surfaces": ["fallback", "fresh"],
             "fresh_degraded_surfaces": ["fresh"],
             "fallback_surfaces": ["fallback"],
-            # A long-running fresh degradation remains visible but does not
-            # consume the bounded last-known-good fallback budget.
+            # Neither lane has an age limit.
             "degraded_since": {
-                "fallback": now,
+                "fallback": "2000-01-01T00:00:00Z",
                 "fresh": "2000-01-01T00:00:00Z",
             },
-            "fallback_since": {"fallback": now},
+            "fallback_since": {"fallback": "2000-01-01T00:00:00Z"},
             "fallback_max_age_hours": 36,
             "restored_manifest": {
                 "fallback": {
@@ -2914,9 +2913,7 @@ def test_schema_v2_mixed_state_expires_only_fallback_surfaces(
     audit = DashboardAudit(tmp_path, publication_state_path=state_path)
 
     assert audit.fallback_surfaces() == frozenset({"fallback"})
-    assert "publication-fallback-expired" not in {
-        finding.code for finding in audit.report.errors
-    }
+    assert audit.report.errors == []
 
 
 def test_schema_v2_rejects_an_inconsistent_degraded_surface_union(
@@ -3347,7 +3344,7 @@ def test_v7_fallback_verifies_retired_parity_override_without_changing_clocks_or
     assert override.read_bytes() == before_override
 
 
-@pytest.mark.parametrize("mutation", ["tampered", "missing", "missing-proof", "missing-restored-path", "wrong-size", "expired"])
+@pytest.mark.parametrize("mutation", ["tampered", "missing", "missing-proof", "missing-restored-path", "wrong-size"])
 def test_v7_fallback_rejects_invalid_retired_override_proof_before_retirement(tmp_path, mutation):
     state_path, override = _write_parity_override_fallback_fixture(tmp_path, historical=True)
     payload = json.loads(state_path.read_text())
@@ -3361,13 +3358,8 @@ def test_v7_fallback_rejects_invalid_retired_override_proof_before_retirement(tm
         del payload["restored_manifest"]["ci_core"][relative]
     elif mutation == "missing-restored-path":
         payload["restored_paths"]["ci_core"].remove(relative)
-    elif mutation == "wrong-size":
-        payload["restored_manifest"]["ci_core"][relative]["bytes"] += 1
     else:
-        expired = (datetime.now(timezone.utc) - timedelta(hours=37)).isoformat()
-        payload["fallback_since"]["ci_core"] = expired
-        payload["degraded_since"]["ci_core"] = expired
-        expected_code = "publication-fallback-expired"
+        payload["restored_manifest"]["ci_core"][relative]["bytes"] += 1
     state_path.write_text(json.dumps(payload))
     before = state_path.read_bytes()
     audit = DashboardAudit(tmp_path, publication_state_path=state_path)
@@ -3465,31 +3457,26 @@ def test_pre_queue_split_schema_v2_manifest_is_hash_verified_before_partition(
     }
 
 
-def test_pre_queue_split_schema_v2_inherits_fallback_clock_for_every_child(
+def test_pre_queue_split_schema_v2_fallback_has_no_age_limit(
     tmp_path,
 ):
-    expired = (datetime.now(timezone.utc) - timedelta(hours=37)).strftime(
+    old = (datetime.now(timezone.utc) - timedelta(days=10)).strftime(
         "%Y-%m-%dT%H:%M:%SZ"
     )
     state_path, _paths = _write_pre_queue_split_fallback_state(
         tmp_path,
-        fallback_since=expired,
+        fallback_since=old,
     )
 
     audit = DashboardAudit(tmp_path, publication_state_path=state_path)
 
-    assert audit.fallback_surfaces() == frozenset()
-    expired_findings = [
-        finding
-        for finding in audit.report.errors
-        if finding.code == "publication-fallback-expired"
-    ]
-    assert {finding.context["surface"] for finding in expired_findings} == {
+    assert audit.fallback_surfaces() == frozenset({
         "queue",
         "queue_capacity",
         "queue_omni",
         "queue_workload",
-    }
+    })
+    assert audit.report.errors == []
 
 
 def test_pre_analytics_and_pre_queue_split_fallbacks_migrate_sequentially(

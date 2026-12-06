@@ -9,8 +9,7 @@ set -euo pipefail
 SURFACE="$1"
 CODE_SHA=$(git rev-parse --verify 'HEAD^{commit}')
 WORK=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/published-state-replay.XXXXXX")
-# The replay judges code, not the age of the published state.
-export PYTHONPATH="$PWD/scripts" CI=1 MAX_DATA_AGE_HOURS=87600
+export PYTHONPATH="$PWD/scripts" CI=1
 unset BUILDKITE_TOKEN BUILDKITE_API_TOKEN
 python scripts/vllm/buildkite_request_guard.py initialize \
   --file "$WORK/buildkite-guard.json" --attempt-id published-state-replay --allowance 0
@@ -84,19 +83,11 @@ def code_findings(state):
     }
 
 
-def unavailable(state):
-    # A surface that only aged out is the clock, not the code under test.
-    return {
-        surface
-        for surface, declaration in (state.get("unavailable_reasons") or {}).items()
-        if declaration.get("reason") != "last-known-good-expired"
-    }
-
-
 regressions = {
     "surfaces newly on last-known-good": set(replayed.get("fallback_surfaces") or [])
     - set(baseline.get("fallback_surfaces") or []),
-    "surfaces newly unavailable": unavailable(replayed) - unavailable(baseline),
+    "surfaces newly unavailable": set(replayed.get("unavailable_surfaces") or [])
+    - set(baseline.get("unavailable_surfaces") or []),
     "new code-side findings": code_findings(replayed) - code_findings(baseline),
 }
 for label, items in regressions.items():

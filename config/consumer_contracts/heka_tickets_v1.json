@@ -11,7 +11,8 @@
   },
   "sources": {
     "publication_status": {
-      "required": ["status", "generated_at", "affected_surfaces"]
+      "required": ["status", "generated_at", "affected_surfaces"],
+      "optional": ["core_data_as_of", "core_stale_after", "full_collection_failing", "surfaces"]
     },
     "main_ci": {
       "wrapper": "main_ci",
