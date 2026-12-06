@@ -72,9 +72,8 @@ jobs:
             constraints.txt
             pyproject.toml
 
-      # cspell:ignore xdist
       - name: Install dependencies
-        run: pip install -c constraints.txt requests pyyaml pytest pytest-xdist cryptography
+        run: pip install -c constraints.txt requests pyyaml pytest cryptography
 
       - name: Replay queue refresh-only publication of the live state
         run: scripts/vllm/replay_published_state.sh queue

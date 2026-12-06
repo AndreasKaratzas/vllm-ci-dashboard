@@ -31,7 +31,7 @@ ALLOWED_SUFFIXES = frozenset({".json", ".jsonl", ".md", ".txt"})
 
 
 def _validation_outcomes(value: object) -> dict[str, dict[str, Any]]:
-    if not isinstance(value, dict) or set(value) != {"live_audit", "deterministic_tests"}:
+    if not isinstance(value, dict) or set(value) != {"live_audit"}:
         raise state.DashboardStateError("Candidate validation proof is malformed")
     result = {}
     failed = False
@@ -257,8 +257,6 @@ def main() -> int:
     outcomes = ("success", "failure", "cancelled", "skipped")
     parser.add_argument("--live-audit-outcome", choices=outcomes, required=True)
     parser.add_argument("--live-audit-exit-code", default="")
-    parser.add_argument("--test-outcome", choices=outcomes, required=True)
-    parser.add_argument("--test-exit-code", default="")
     args = parser.parse_args()
     os.environ["GIT_NO_LAZY_FETCH"] = "1"
     os.environ["GIT_OPTIONAL_LOCKS"] = "0"
@@ -276,7 +274,6 @@ def main() -> int:
             expected_code_sha=args.expected_code_sha, expected_generation_id=args.expected_generation_id,
             validation_outcomes={
                 "live_audit": {"outcome": args.live_audit_outcome, "exit_code": exit_code(args.live_audit_exit_code)},
-                "deterministic_tests": {"outcome": args.test_outcome, "exit_code": exit_code(args.test_exit_code)},
             },
         )
     except (state.DashboardStateError, OSError, tarfile.TarError) as exc:

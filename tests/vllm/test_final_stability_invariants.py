@@ -41,28 +41,3 @@ def test_every_python_job_pins_the_exact_project_interpreter() -> None:
             assert setup_steps[0].get("with", {}).get("python-version") == "3.12.13", (
                 f"{path.name}:{job_name} must pin Python 3.12.13"
             )
-
-
-def test_hourly_pytest_output_is_bounded_and_opaque() -> None:
-    workflow = _workflow("hourly-master.yml")
-    steps = workflow["jobs"]["collect-and-deploy"]["steps"]
-    run_tests = next(step for step in steps if step.get("id") == "run-tests")
-    script = run_tests["run"]
-
-    assert "base64.b64encode" in script
-    assert "[-4_096:]" in script
-    assert "[-16_000:]" in script
-    assert "[-60_000:]" in script
-    assert "TESTEOF" not in script
-    assert "failures<<" not in script
-    assert "output<<" not in script
-
-    issue_step = next(
-        step for step in steps if step.get("name") == "Create hourly validation incident"
-    )
-    assert issue_step["env"]["HOURLY_TEST_OUTPUT"] == (
-        "${{ steps.run-tests.outputs.output }}"
-    )
-    issue_script = issue_step["with"]["script"]
-    assert "Buffer.from(value, 'base64').toString('utf8')" in issue_script
-    assert "${{ steps.run-tests.outputs" not in issue_script

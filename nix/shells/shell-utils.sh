@@ -64,7 +64,7 @@ dash-collect() {
 }
 
 dash-render() {
-    echo -e "${CYAN}Rendering dashboards...${NC}"
+    echo -e "${CYAN}Rendering site data...${NC}"
     python scripts/render.py
 }
 

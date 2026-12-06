@@ -1,12 +1,15 @@
 # Project Dashboard
 
-Auto-updated tracking of AMD GPU ecosystem projects. Last updated: **2026-10-21 02:53 UTC**
+Tracking of AMD GPU ecosystem projects.
 
 ## Overview
 
-| Project | Role | Latest Release | Open PRs | Open Issues | Links |
-|---------|------|----------------|----------|-------------|-------|
-| **vllm** | watch | v0.28.0 | - | 3 | [repo](https://github.com/vllm-project/vllm) / [fork](https://github.com/sunway513/vllm) |
+| Project | Role | Links |
+|---------|------|-------|
+| **vllm** | watch | [repo](https://github.com/vllm-project/vllm) / [fork](https://github.com/sunway513/vllm) |
+
+Tracked projects are configured in [`config/projects.yaml`](config/projects.yaml);
+release, PR and issue counts are on the live dashboard.
 
 ## Live Dashboard
 
@@ -31,11 +34,33 @@ operational data are published by the scheduled/dispatch
 | **CI Analytics** | AMD MI test health, median latency over the latest five completed relevant main CI nightlies, reliability, DNS, agent health, and ROCm docker build run times |
 | **Omni** | Current Omni MI active-job evidence, MI queue windows, queued-age bands, and daily deltas |
 
-## Markdown Dashboards
+## Maintainer Notes
 
-- [PR Tracker](dashboards/pr-tracker.md) — all tracked PRs across projects
-- [Weekly Digest](dashboards/weekly-digest.md) — weekly summary of releases, PRs, and issues
 - [Dashboard Audit](dashboards/dashboard-audit.md) — source-of-truth map and hidden-bug checklist
+- [Dashboard Cleanup](dashboards/dashboard-cleanup.md) — removal inventory
+
+## If publication is blocked
+
+The site keeps serving its last published state while a run fails, so nothing
+needs to be rolled back. To find and clear the block:
+
+1. Open the newest failed **Data Collection** run
+   (`gh run list --workflow hourly-master.yml --status failure --limit 5`) and
+   read the first failed step. The usual ones are `Select validated publication
+   surfaces`, `Live publication audit` (its findings are in the
+   `live-publication-audit` artifact and in the open `Hourly validation failure`
+   issue) and `Enforce publication validation results`.
+2. The source test suite is not part of that run. It gates code in **CI**
+   (`ci.yml`) only, so a red data run is a data, upstream or platform problem,
+   and a red CI run never stops publication.
+3. Reproduce a queue or DNS refresh of the real published state locally, with no
+   Buildkite token: `scripts/vllm/replay_published_state.sh queue` (or
+   `dns_health`) on a clean checkout of the code under test.
+4. After merging a fix, a push that touches `scripts/`, `config/` or the
+   workflow starts a full collection by itself. Otherwise dispatch one:
+   `gh workflow run hourly-master.yml --ref main`. The 15-minute
+   **Publication Recovery Watchdog** also retries within its admission limits
+   (`gh workflow run publication-watchdog.yml --ref main` wakes it early).
 
 ## Data Collection
 
@@ -71,7 +96,7 @@ Buildkite-native p50/p95 remain the site-comparable queue series. Percentiles re
 | `scripts/vllm/ci_main_failure_watcher.py` | Track confirmed AMD MI test-group incidents on main for the CI Analytics incidents view |
 | `scripts/vllm/amd_duration_regression_watcher.py` | Track sustained AMD MI test-step slowdowns on main for the slowdowns view |
 | `scripts/vllm/audit_dashboard_data.py` | Cross-surface audit for data totals, frontend assumptions, links, and deploy safety |
-| `scripts/render.py` | Generate markdown dashboards and site data |
+| `scripts/render.py` | Generate `data/site/projects.json` for the site |
 | `scripts/build_site.py` | Assemble `docs/` and `data/` into `_site/` for Pages |
 
 Tokenless collection, transformation, and validation steps can be run manually:
@@ -104,7 +129,6 @@ python scripts/render.py
 python scripts/build_site.py --cache-bust-index
 ```
 
-Configure tracked projects in [`config/projects.yaml`](config/projects.yaml).
 Current CI execution metrics use only AMD MI GPU jobs from the `ci` pipeline.
 Non-MI execution and legacy `amd-ci` data do not contribute to current CI health, latency, or reliability.
 Parity and AMD mirrors use current upstream `main` GPU YAML as an immutable configuration benchmark; they do not track upstream GPU execution.
@@ -176,7 +200,7 @@ workflows locally. The shell hook wires up shortcut functions:
 | Function | What it does |
 |----------|--------------|
 | `dash-collect` | Run the local collector pipeline (`collect.py`, `collect_activity.py`, `collect_ci.py`) |
-| `dash-render` | Regenerate `data/site/projects.json` and markdown dashboards |
+| `dash-render` | Regenerate `data/site/projects.json` |
 | `dash-test` | Run the pytest suite |
 | `dash-clean` | Remove generated artifacts (`_site/`, caches) |
 | `dash-lint-js` / `dash-fmt-js` | `cspell` + `prettier` over `docs/assets/js` |

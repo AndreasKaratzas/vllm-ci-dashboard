@@ -10630,7 +10630,6 @@ class DashboardAudit:
             "name: Save private analytics build cache",
             "name: Save immutable runtime source checkpoint",
             "name: Live publication audit",
-            "name: Run test suite",
             "name: Enforce publication validation results",
             "python scripts/build_site.py --cache-bust-index",
         ]

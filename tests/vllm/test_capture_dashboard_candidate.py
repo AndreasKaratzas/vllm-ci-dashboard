@@ -17,7 +17,6 @@ from vllm import dashboard_state as state
 
 FAILURE = {
     "live_audit": {"outcome": "failure", "exit_code": 1},
-    "deterministic_tests": {"outcome": "success", "exit_code": 0},
 }
 
 
@@ -178,16 +177,11 @@ def test_capture_keeps_repository_storage_envelope(candidate):
 
 
 @pytest.mark.parametrize("proof", [
-    {"live_audit": {"outcome": "success", "exit_code": 0},
-     "deterministic_tests": {"outcome": "success", "exit_code": 0}},
-    {"live_audit": {"outcome": "success", "exit_code": 0},
-     "deterministic_tests": {"outcome": "skipped", "exit_code": None}},
-    {"live_audit": {"outcome": "failure", "exit_code": True},
-     "deterministic_tests": {"outcome": "success", "exit_code": 0}},
-    {"live_audit": {"outcome": "failure", "exit_code": "1"},
-     "deterministic_tests": {"outcome": "success", "exit_code": 0}},
-    {"live_audit": {"outcome": "failure", "exit_code": 256},
-     "deterministic_tests": {"outcome": "success", "exit_code": 0}},
+    {"live_audit": {"outcome": "success", "exit_code": 0}},
+    {"live_audit": {"outcome": "skipped", "exit_code": None}},
+    {"live_audit": {"outcome": "failure", "exit_code": True}},
+    {"live_audit": {"outcome": "failure", "exit_code": "1"}},
+    {"live_audit": {"outcome": "failure", "exit_code": 256}},
 ])
 def test_healthy_or_malformed_validation_proof_never_creates_archive(candidate, proof):
     root, policy, code, manifest, output = candidate
@@ -207,12 +201,10 @@ def test_workflow_captures_before_enforcement_with_no_token_or_publication_side_
     upload = steps[names.index("Upload exact collected candidate diagnostics")]
     assert names.index("Prepare bounded dashboard state candidate") < names.index(capture_step["name"])
     assert names.index("Live publication audit") < names.index(capture_step["name"])
-    assert names.index("Run test suite") < names.index(capture_step["name"])
     assert names.index(upload["name"]) < names.index("Enforce publication validation results")
     assert capture_step["continue-on-error"] is True and upload["continue-on-error"] is True
     assert "always()" in capture_step["if"] and "steps.state-candidate.outcome == 'success'" in capture_step["if"]
     assert "steps.live-data-audit.outcome == 'failure'" in capture_step["if"]
-    assert "steps.run-tests.outputs.exit_code != '0'" in capture_step["if"]
     assert "BUILDKITE" not in str(capture_step.get("env", {}))
     assert upload["with"]["overwrite"] is False
     assert upload["with"]["retention-days"] == 1

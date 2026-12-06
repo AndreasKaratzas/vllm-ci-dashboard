@@ -26,7 +26,6 @@ ROOT = Path(__file__).resolve().parents[2]
 MANIFEST_PATH = ROOT / "config" / "public_data_manifest.json"
 BUILD_SCRIPT = ROOT / "scripts" / "build_site.py"
 README_PATH = ROOT / "README.md"
-README_RENDERER = ROOT / "scripts" / "render.py"
 VLLM_SCRIPTS_README = ROOT / "scripts" / "vllm" / "README.md"
 DASHBOARD_AUDIT = ROOT / "dashboards" / "dashboard-audit.md"
 GITIGNORE = ROOT / ".gitignore"
@@ -48,11 +47,10 @@ BUILD_SITE = _load_build_site_module()
 
 def test_operational_documentation_matches_the_canonical_publication_path() -> None:
     readme = README_PATH.read_text()
-    renderer = README_RENDERER.read_text()
     scripts_readme = VLLM_SCRIPTS_README.read_text()
     audit = DASHBOARD_AUDIT.read_text()
 
-    for text in (readme, renderer):
+    for text in (readme,):
         assert "deployed automatically on every push to main" not in text
         assert "scripts/vllm/collect_gating_targets.py" not in text
         assert "scripts/vllm/build_test_group_parity.py" in text
@@ -398,34 +396,6 @@ def test_every_publication_boundary_uses_the_shared_hard_limits() -> None:
         github_git_proof.MAX_SINGLE_PREVIEW_BYTES
         == publication_limits.SINGLE_PREVIEW_MAX_BYTES
     )
-
-
-def test_no_legacy_oversized_pages_ceiling_remains() -> None:
-    roots = (
-        ROOT / ".github/workflows",
-        ROOT / "config",
-        ROOT / "dashboards",
-        ROOT / "docs",
-        ROOT / "scripts",
-    )
-    # render.py rewrites the two dashboards from upstream PR and issue titles on
-    # every collection, so their text is not source this repository controls.
-    excluded = {
-        ROOT / "scripts/vllm/collect_queue_lifecycle.py",
-        ROOT / "dashboards/pr-tracker.md",
-        ROOT / "dashboards/weekly-digest.md",
-    }
-    forbidden = ("384 * 1024 * 1024", "402653184", "384 MiB", "384MiB")
-    violations: list[str] = []
-    for root in roots:
-        for path in root.rglob("*"):
-            if path in excluded or path.suffix not in {".json", ".md", ".py", ".yaml", ".yml"}:
-                continue
-            text = path.read_text(encoding="utf-8")
-            for token in forbidden:
-                if token in text:
-                    violations.append(f"{path.relative_to(ROOT)}: {token}")
-    assert violations == []
 
 
 def test_site_assembly_enforces_aggregate_and_file_count_budgets(

@@ -4443,7 +4443,7 @@ def test_dashboard_audit_compares_health_with_observed_matrix_cells(tmp_path):
     }
 
 
-def test_hourly_workflow_orders_live_audit_tests_and_enforcement(tmp_path):
+def test_hourly_workflow_orders_live_audit_and_enforcement(tmp_path):
     workflows = tmp_path / ".github/workflows"
     workflows.mkdir(parents=True)
     ordered_steps = [
@@ -4463,7 +4463,6 @@ def test_hourly_workflow_orders_live_audit_tests_and_enforcement(tmp_path):
         "name: Save private analytics build cache",
         "name: Save immutable runtime source checkpoint",
         "name: Live publication audit",
-        "name: Run test suite",
         "name: Enforce publication validation results",
         "python scripts/build_site.py --cache-bust-index",
     ]
@@ -4480,7 +4479,7 @@ def test_hourly_workflow_orders_live_audit_tests_and_enforcement(tmp_path):
     }
 
     reordered = ordered_steps.copy()
-    test_idx = reordered.index("name: Run test suite")
+    test_idx = reordered.index("name: Live publication audit")
     enforce_idx = reordered.index("name: Enforce publication validation results")
     reordered[test_idx], reordered[enforce_idx] = (
         reordered[enforce_idx],
