@@ -1,0 +1,112 @@
+{
+  "description": "Control fields of the published selector state at dashboard-state dd6a252e (2026-12-05T21:28Z): six surfaces on last-known-good data while queue refreshes kept publishing. Restore manifests and diagnostic rows are omitted. baseline_ref is supplied by the test.",
+  "publication_state": {
+    "schema_version": 2,
+    "surface_contract_version": 9,
+    "generated_at": "2026-12-05T21:23:48Z",
+    "mode": "mixed",
+    "degraded_surfaces": [
+      "agent_health",
+      "ci_analytics",
+      "ci_core",
+      "docker_builds",
+      "queue_capacity",
+      "queue_omni",
+      "queue_workload"
+    ],
+    "fresh_degraded_surfaces": [
+      "docker_builds"
+    ],
+    "fallback_surfaces": [
+      "agent_health",
+      "ci_analytics",
+      "ci_core",
+      "queue_capacity",
+      "queue_omni",
+      "queue_workload"
+    ],
+    "degraded_since": {
+      "agent_health": "2026-12-04T23:22:01Z",
+      "ci_analytics": "2026-12-04T23:22:01Z",
+      "ci_core": "2026-12-04T23:22:01Z",
+      "docker_builds": "2026-12-04T22:32:03Z",
+      "queue_capacity": "2026-12-04T23:02:42Z",
+      "queue_omni": "2026-12-04T23:22:01Z",
+      "queue_workload": "2026-12-04T23:02:42Z"
+    },
+    "fallback_since": {
+      "agent_health": "2026-12-04T23:22:01Z",
+      "ci_analytics": "2026-12-04T23:22:01Z",
+      "ci_core": "2026-12-04T23:22:01Z",
+      "queue_capacity": "2026-12-04T23:02:42Z",
+      "queue_omni": "2026-12-04T23:22:01Z",
+      "queue_workload": "2026-12-04T23:02:42Z"
+    },
+    "fallback_max_age_hours": 36,
+    "collector_failures": [],
+    "collector_failure_streaks": {},
+    "collector_incident_policy": {
+      "alert": true,
+      "reason": "non-collector-publication-finding",
+      "transient_persistence_runs_required": 2,
+      "max_observed_streak": 0
+    },
+    "incident_policy": {
+      "alert": true,
+      "reason": "non-collector-publication-finding",
+      "transient_persistence_runs_required": 2,
+      "max_observed_streak": 0
+    },
+    "upstream_retry_observations": [],
+    "upstream_retry_streaks": {},
+    "final_errors": [],
+    "candidate_errors": []
+  },
+  "sources": {
+    "analytics": {
+      "timestamp": "2026-12-04T17:06:23Z"
+    },
+    "agent_health": {
+      "timestamp": "2026-12-04T17:09:00Z"
+    },
+    "ci_health": {
+      "timestamp": "2026-12-04T17:05:49Z"
+    },
+    "config_parity": {
+      "timestamp": "2026-12-04T17:05:46Z"
+    },
+    "test_group_parity": {
+      "timestamp": "2026-12-04T17:06:12Z"
+    },
+    "amd_test_matrix": {
+      "timestamp": "2026-12-04T17:06:01Z"
+    },
+    "capacity_monitor": {
+      "timestamp": "2026-12-04T16:59:05Z"
+    },
+    "workload_mapping": {
+      "timestamp": "2026-12-04T16:59:11Z"
+    },
+    "queue_timeseries": {
+      "timestamp": "2026-12-05T21:21:42Z"
+    },
+    "queue_jobs": {
+      "timestamp": "2026-12-05T21:21:42Z"
+    },
+    "omni_heuristic": {
+      "timestamp": "2026-12-04T17:05:02Z"
+    },
+    "project_items": {
+      "timestamp": "2026-12-04T17:10:43Z"
+    },
+    "perf_eval": {
+      "timestamp": "2026-12-04T17:10:35Z"
+    },
+    "amd_test_signal": {
+      "timestamp": "2026-12-04T07:00:05.022Z"
+    },
+    "main_ci": {
+      "timestamp": "2026-12-04T17:06:23Z"
+    }
+  }
+}
