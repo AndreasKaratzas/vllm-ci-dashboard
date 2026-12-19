@@ -1,0 +1,162 @@
+{
+  "generated_at": "2026-12-19T12:03:36Z",
+  "mttf": {
+    "avg_days": null,
+    "median_days": null,
+    "count": 0
+  },
+  "top_offenders": [
+    {
+      "test_id": ":amd: (MI355) LM Eval PCP Shard 1/3::__unidentified_failures__",
+      "label": "failing",
+      "pass_rate": 0.0,
+      "appearances": 3,
+      "last_seen": "2026-12-19",
+      "first_failure": "2026-12-16",
+      "failure_streak": 3,
+      "history": [
+        "F",
+        "F",
+        "F"
+      ],
+      "module": ":amd: (MI355) LM Eval PCP Shard 1/3",
+      "mean_duration": 0.0
+    },
+    {
+      "test_id": ":amd: (MI355) Distributed Features Examples::__job_level__",
+      "label": "flaky",
+      "pass_rate": 0.75,
+      "appearances": 8,
+      "last_seen": "2026-12-19",
+      "first_failure": "2026-12-18",
+      "failure_streak": 2,
+      "history": [
+        "P",
+        "P",
+        "P",
+        "P",
+        "P",
+        "P",
+        "F",
+        "F"
+      ],
+      "module": ":amd: (MI355) Distributed Features Examples",
+      "mean_duration": 0.0
+    }
+  ],
+  "new_failures": [],
+  "recently_fixed": [],
+  "degrading_modules": [
+    {
+      "module": ":amd: (MI355) LM Eval PCP Shard 1/3",
+      "avg_pass_rate": 0.5,
+      "total_tests": 2,
+      "failing": 1,
+      "flaky": 0,
+      "passing": 1
+    },
+    {
+      "module": ":amd: (MI355) Distributed Features Examples",
+      "avg_pass_rate": 0.75,
+      "total_tests": 1,
+      "failing": 0,
+      "flaky": 1,
+      "passing": 0
+    }
+  ],
+  "pass_rate_trend": [
+    {
+      "build_number": 111989,
+      "date": "2026-12-19",
+      "pass_rate": 0.9999,
+      "total": 78750,
+      "failed": 4
+    },
+    {
+      "build_number": 111817,
+      "date": "2026-12-18",
+      "pass_rate": 0.9999,
+      "total": 85293,
+      "failed": 4
+    },
+    {
+      "build_number": 111510,
+      "date": "2026-12-17",
+      "pass_rate": 0.9999,
+      "total": 87320,
+      "failed": 7
+    },
+    {
+      "build_number": 111241,
+      "date": "2026-12-16",
+      "pass_rate": 0.9999,
+      "total": 78658,
+      "failed": 6
+    },
+    {
+      "build_number": 110940,
+      "date": "2026-12-15",
+      "pass_rate": 1.0,
+      "total": 79108,
+      "failed": 1
+    },
+    {
+      "build_number": 110576,
+      "date": "2026-12-14",
+      "pass_rate": 1.0,
+      "total": 81730,
+      "failed": 0
+    },
+    {
+      "build_number": 110403,
+      "date": "2026-12-13",
+      "pass_rate": 1.0,
+      "total": 85056,
+      "failed": 0
+    },
+    {
+      "build_number": 110317,
+      "date": "2026-12-12",
+      "pass_rate": 1.0,
+      "total": 84246,
+      "failed": 0
+    }
+  ],
+  "publication_retention": {
+    "policy": "retain_ranked_whole_failure_trend_rows",
+    "max_bytes": 1048576,
+    "complete_relative_to_source": true,
+    "collections": {
+      "top_offenders": {
+        "source": 2,
+        "published": 2,
+        "omitted": 0,
+        "complete": true
+      },
+      "new_failures": {
+        "source": 0,
+        "published": 0,
+        "omitted": 0,
+        "complete": true
+      },
+      "recently_fixed": {
+        "source": 0,
+        "published": 0,
+        "omitted": 0,
+        "complete": true
+      },
+      "degrading_modules": {
+        "source": 2,
+        "published": 2,
+        "omitted": 0,
+        "complete": true
+      },
+      "pass_rate_trend": {
+        "source": 8,
+        "published": 8,
+        "omitted": 0,
+        "complete": true
+      }
+    }
+  }
+}
