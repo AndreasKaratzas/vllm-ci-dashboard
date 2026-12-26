@@ -1,0 +1,138 @@
+{
+  "generated_at": "2026-12-26T12:58:45Z",
+  "mttf": {
+    "avg_days": null,
+    "median_days": null,
+    "count": 0
+  },
+  "top_offenders": [
+    {
+      "test_id": ":amd: (MI355) Distributed Features Examples::__job_level__",
+      "label": "flaky",
+      "pass_rate": 0.5,
+      "appearances": 8,
+      "last_seen": "2026-12-26",
+      "first_failure": null,
+      "failure_streak": 0,
+      "history": [
+        "F",
+        "F",
+        "F",
+        "F",
+        "P",
+        "P",
+        "P",
+        "P"
+      ],
+      "module": ":amd: (MI355) Distributed Features Examples",
+      "mean_duration": 0.0
+    }
+  ],
+  "new_failures": [],
+  "recently_fixed": [],
+  "degrading_modules": [
+    {
+      "module": ":amd: (MI355) Distributed Features Examples",
+      "avg_pass_rate": 0.5,
+      "total_tests": 1,
+      "failing": 0,
+      "flaky": 1,
+      "passing": 0
+    }
+  ],
+  "pass_rate_trend": [
+    {
+      "build_number": 113192,
+      "date": "2026-12-26",
+      "pass_rate": 1.0,
+      "total": 78921,
+      "failed": 0
+    },
+    {
+      "build_number": 113088,
+      "date": "2026-12-25",
+      "pass_rate": 1.0,
+      "total": 75993,
+      "failed": 0
+    },
+    {
+      "build_number": 112923,
+      "date": "2026-12-24",
+      "pass_rate": 1.0,
+      "total": 74926,
+      "failed": 2
+    },
+    {
+      "build_number": 112712,
+      "date": "2026-12-23",
+      "pass_rate": 0.9999,
+      "total": 80469,
+      "failed": 4
+    },
+    {
+      "build_number": 112454,
+      "date": "2026-12-22",
+      "pass_rate": 1.0,
+      "total": 78000,
+      "failed": 2
+    },
+    {
+      "build_number": 112186,
+      "date": "2026-12-21",
+      "pass_rate": 1.0,
+      "total": 79814,
+      "failed": 2
+    },
+    {
+      "build_number": 112053,
+      "date": "2026-12-20",
+      "pass_rate": 0.9999,
+      "total": 79714,
+      "failed": 3
+    },
+    {
+      "build_number": 111989,
+      "date": "2026-12-19",
+      "pass_rate": 0.9999,
+      "total": 78750,
+      "failed": 4
+    }
+  ],
+  "publication_retention": {
+    "policy": "retain_ranked_whole_failure_trend_rows",
+    "max_bytes": 1048576,
+    "complete_relative_to_source": true,
+    "collections": {
+      "top_offenders": {
+        "source": 1,
+        "published": 1,
+        "omitted": 0,
+        "complete": true
+      },
+      "new_failures": {
+        "source": 0,
+        "published": 0,
+        "omitted": 0,
+        "complete": true
+      },
+      "recently_fixed": {
+        "source": 0,
+        "published": 0,
+        "omitted": 0,
+        "complete": true
+      },
+      "degrading_modules": {
+        "source": 1,
+        "published": 1,
+        "omitted": 0,
+        "complete": true
+      },
+      "pass_rate_trend": {
+        "source": 8,
+        "published": 8,
+        "omitted": 0,
+        "complete": true
+      }
+    }
+  }
+}
